@@ -9,4 +9,12 @@ const server = http.createServer((req, res) => {
 
 server.listen(port, () => {
   console.log(`Server is up and on standby at the port. ${port}`);
+  const LOG_INTERVAL = 10;
+  const BURST_COUNT = 100;
+
+  setInterval(() => {
+    for (let i = 0; i < BURST_COUNT; i += 1) {
+      console.log(`Thanos log test at ${new Date().toISOString()}`);
+    }
+  }, interval);
 });

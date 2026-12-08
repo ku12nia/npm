@@ -44,7 +44,7 @@ pipeline {
                             echo "✅ Local source code siap dibuild."
                         }
                     } else {
-                        echo "🌐 Server Mode Active. Mengambil repository untuk environment: ${targetEnv} (Branch: ${targetBranch})..."
+                        echo "🌐 Server Mode Active. Retrieving repository for environment: ${targetEnv} (Branch: ${targetBranch})..."
                         cleanWs()
                         try {
                             checkout([
@@ -59,7 +59,7 @@ pipeline {
                                     credentialsId: 'github-creds'
                                 ]]
                             ])
-                            echo "✅ Berhasil checkout dari branch: ${targetBranch}."
+                            echo "✅ Successfully checked out from branch: ${targetBranch}."
 
                             env.GIT_COMMIT_MSG = sh(script: 'git log -1 --pretty=%B', returnStdout: true).trim()
                             env.GIT_COMMIT_AUTHOR = sh(script: 'git log -1 --pretty=%an', returnStdout: true).trim()
@@ -67,8 +67,8 @@ pipeline {
                             echo "Commit Message: ${env.GIT_COMMIT_MSG}"
 
                         } catch (Exception e) {
-                            echo "❌ Gagal checkout code dari branch: ${targetBranch}."
-                            error("Pipeline dihentikan karena gagal checkout repository: ${e.getMessage()}")
+                            echo "❌ Failed to check out code from branch: ${targetBranch}."
+                            error("Pipeline stopped due to a failure in checking out the repository: ${e.getMessage()}")
                         }
                     }
                 }
@@ -124,7 +124,7 @@ pipeline {
         stage('2.2. Security - SonarQube Quality Gate') {
             steps {
                 script {
-                    echo "⏳ Menunggu hasil Quality Gate dari SonarQube..."
+                    echo "⏳ Waiting for the SonarQube Quality Gate result."
                     withCredentials([string(credentialsId: 'sonar-token', variable: 'SONAR_TOKEN')]) {
                         sleep 5
                         def qgResponse = sh(script: "curl -s -u \${SONAR_TOKEN}: http://192.168.0.136:9002/api/qualitygates/project_status?projectKey=node-app-backend", returnStdout: true).trim()

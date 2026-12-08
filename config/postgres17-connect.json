@@ -3,12 +3,14 @@
         "1": {
             "Name": "Local PostgreSQL Lab",
             "Group": "Servers",
-            "Host": "postgres",
+            "Host": "host.docker.internal",
             "Port": 5432,
             "MaintenanceDB": "postgres",
             "Username": "postgres",
-            "PassFile": "/tmp/pgpass",
-            "SavePassword": true
+            "SavePassword": true,
+            "ConnectionParameters": {
+                "sslmode": "prefer"
+            }
         }
     }
 }

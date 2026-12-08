@@ -1,14 +1,28 @@
 ﻿# ==============================================================================
-# DEVOPS LAB AUTOMATION SCRIPT (K3s, Docker, Vault, ArgoCD, Nexus, Terraform)
+# MASTER DEVOPS LAB AUTOMATION SCRIPT
+# Stack 1 (CI/CD & GitOps): Jenkins, PostgreSQL, MinIO, Nexus 3, SonarQube,
+#                          Ingress-Nginx, ArgoCD, PGAdmin, HashiCorp Vault
+# Stack 2 (Observability) : MinIO (S3 Backend), Kube-Prometheus, Thanos,
+#                          Grafana, Monitoring Ingress & Windows Hosts
+#
 # Usage:
-#   .\scripts\powershell\install.ps1              -> Normal / Idempotent run
-#   .\scripts\powershell\install.ps1 -CleanVault  -> Force reset & re-init Vault
+#   .\scripts\powershell\install.ps1                  -> Full idempotent setup
+#   .\scripts\powershell\install.ps1 -CleanVault      -> Force reset & re-init Vault
+#   .\scripts\powershell\install.ps1 -SkipMonitoring  -> Setup CI/CD & GitOps only
 # ==============================================================================
 param (
-    [switch]$CleanVault
+    [switch]$CleanVault,
+    [switch]$SkipMonitoring
 )
 
 $ErrorActionPreference = "Stop"
+
+function Write-Phase {
+    param([string]$Message)
+    Write-Host "`n==================================================================" -ForegroundColor Cyan
+    Write-Host " $Message" -ForegroundColor Cyan
+    Write-Host "==================================================================" -ForegroundColor Cyan
+}
 
 function Write-Log {
     param (
@@ -20,33 +34,70 @@ function Write-Log {
     Write-Host "[$timestamp] $Message" -ForegroundColor $ForegroundColor
 }
 
-# Resolve Project Root dynamically so paths work regardless of where script is invoked
+# Resolve Project Root dynamically (assuming script lives in scripts\powershell\install.ps1)
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location $ProjectRoot
 
 # ==============================================================================
-Write-Host "`n==========================================================" -ForegroundColor Cyan
-Write-Host "PHASE 0: ENVIRONMENT & 3-TIER BINARY CACHE (bin/ -> Nexus -> Internet)" -ForegroundColor Yellow
-Write-Host "==========================================================" -ForegroundColor Cyan
+# PHASE 0: ENVIRONMENT (.env), CLI VALIDATION & 3-TIER BINARY CACHE
+# ==============================================================================
+Write-Phase "PHASE 0: ENVIRONMENT, CLI VALIDATION & 3-TIER BINARY CACHE"
+
 $envFilePath = Join-Path $ProjectRoot ".env"
 if (Test-Path $envFilePath) {
     Write-Log "Loading environment variables from $envFilePath..." -ForegroundColor Cyan
+    $envContentRaw = Get-Content $envFilePath -Raw
+
+    # 1. Standard KEY=VALUE parser (ignores comments, JSON lines, and notes)
     Get-Content $envFilePath | ForEach-Object {
-        if ($_ -match '^\s*([^#\s][^=]+)=(.*)$') {
-            $name  = $matches[1].Trim()
-            $value = $matches[2].Trim()
-            [Environment]::SetEnvironmentVariable($name, $value, "Process")
+        $line = $_.Trim()
+        if ($line -and -not $line.StartsWith("#") -and ($line -match '^[A-Za-z_][A-Za-z0-9_]*=(.*)$')) {
+            $parts = $line -split "=", 2
+            if ($parts.Length -eq 2) {
+                [Environment]::SetEnvironmentVariable($parts[0].Trim(), $parts[1].Trim(), "Process")
+            }
         }
     }
-    Write-Log "✅ .env loaded successfully." -ForegroundColor Green
+
+    # 2. Extract Telegram Bot Token, Chat ID & Smee Webhook Proxy from .env notes
+    if ($envContentRaw -match '([0-9]{8,12}:[A-Za-z0-9_-]{30,})') {
+        [Environment]::SetEnvironmentVariable("TELEGRAM_BOT_TOKEN", $matches[1], "Process")
+    }
+    if ($envContentRaw -match 'chatId\s*=\s*"([^"]+)"') {
+        [Environment]::SetEnvironmentVariable("TELEGRAM_CHAT_ID", $matches[1], "Process")
+    }
+    if (-not $env:WEBHOOK_PROXY_URL -and ($envContentRaw -match '(https://smee\.io/[A-Za-z0-9]+)')) {
+        [Environment]::SetEnvironmentVariable("WEBHOOK_PROXY_URL", $matches[1], "Process")
+    }
+
+    # 3. Extract Vault JSON block if present in .env as fallback backup
+    if ($envContentRaw -match '(?s)(\{\s*"unseal_keys_b64".*?"root_token"\s*:\s*"[^"]+"\s*\})') {
+        [Environment]::SetEnvironmentVariable("VAULT_BACKUP_JSON", $matches[1], "Process")
+    }
+
+    Write-Log "✅ .env loaded successfully (including Telegram, Webhook & Vault metadata)." -ForegroundColor Green
 } else {
-    Write-Log "⚠️ Warning: .env file not found at $envFilePath! Please create it before proceeding." -ForegroundColor Red
+    Write-Log "❌ Error: .env file not found at $envFilePath! Please create it before proceeding." -ForegroundColor Red
     exit 1
 }
 
-$WorkspaceName = if ($env:WORKSPACE_NAME) { $env:WORKSPACE_NAME } else { "npm-cicd" }
-$WorkspaceDir  = "/var/jenkins_home/workspace/$WorkspaceName"
+# Validasi Prasyarat CLI & Docker Engine
+$RequiredTools = @("docker", "kubectl", "helm")
+foreach ($tool in $RequiredTools) {
+    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+        Write-Log "❌ Tool '$tool' tidak ditemukan di PATH. Harap install terlebih dahulu." -ForegroundColor Red
+        exit 1
+    }
+}
 
+docker info > $null 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Log "❌ Docker Desktop belum berjalan. Silakan jalankan Docker Desktop terlebih dahulu." -ForegroundColor Red
+    exit 1
+}
+Write-Log "✅ Docker Engine dan CLI (docker, kubectl, helm) siap." -ForegroundColor Green
+
+# 3-Tier Binary Cache (bin/ -> Nexus -> Downloads/Internet)
 $binFolderPath = Join-Path $ProjectRoot "bin"
 if (-not (Test-Path -Path $binFolderPath -PathType Container)) {
     New-Item -ItemType Directory -Path $binFolderPath -Force | Out-Null
@@ -77,12 +128,11 @@ $missingFiles = $requiredBinaries | Where-Object { -not (Test-Path (Join-Path $b
 if ($missingFiles.Count -gt 0) {
     Write-Log "⚠️ Missing binaries in bin/. Checking local Nexus -> Downloads -> Internet..." -ForegroundColor Yellow
     $nexusRawBase   = "http://127.0.0.1:8082/repository/raw-binaries"
-    $fallbackSource = "C:\Users\evoel\Downloads"
+    $fallbackSource = Join-Path $env:USERPROFILE "Downloads"
 
     foreach ($miss in $missingFiles) {
         $destPath = Join-Path $binFolderPath $miss
 
-        # Tier 2: Cek apakah Nexus lokal sudah menyala dan menyimpan filenya
         $nexusCode = cmd /c "curl.exe -s -o nul -w %{http_code} ""$nexusRawBase/$miss"" 2>nul"
         if ($nexusCode -and $nexusCode.Trim() -eq "200") {
             Write-Log "⚡ Pulling $miss from local Nexus cache..." -ForegroundColor Cyan
@@ -90,7 +140,6 @@ if ($missingFiles.Count -gt 0) {
             continue
         }
 
-        # Tier 3a: Cek folder Downloads
         $possibleSource = Join-Path $fallbackSource $miss
         if (Test-Path $possibleSource) {
             Write-Log "🔄 Auto-copying $miss from Downloads..." -ForegroundColor Cyan
@@ -98,7 +147,6 @@ if ($missingFiles.Count -gt 0) {
             continue
         }
 
-        # Tier 3b: Download dari release resmi via host Windows
         if ($binaryUrls.ContainsKey($miss)) {
             Write-Log "⬇️ Downloading $miss from official release..." -ForegroundColor Cyan
             curl.exe -fsSL "$($binaryUrls[$miss])" -o "$destPath"
@@ -115,9 +163,10 @@ Write-Log "✅ All required binaries are complete and verified." -ForegroundColo
 
 
 # ==============================================================================
-Write-Host "`n==========================================================" -ForegroundColor Cyan
-Write-Host "PHASE 1: DOCKER COMPOSE SERVICES (Jenkins, PostgreSQL, MinIO, Nexus, SonarQube)" -ForegroundColor Yellow
-Write-Host "==========================================================" -ForegroundColor Cyan
+# PHASE 1: DOCKER COMPOSE SERVICES (Jenkins, PostgreSQL, MinIO, Nexus, SonarQube)
+# ==============================================================================
+Write-Phase "PHASE 1: DOCKER COMPOSE SERVICES (Jenkins, PostgreSQL, MinIO, Nexus, SonarQube)"
+
 if (-not [string]::IsNullOrWhiteSpace($env:DOCKER_USER) -and -not [string]::IsNullOrWhiteSpace($env:DOCKER_PASS)) {
     Write-Log "Logging in to Docker Hub as $($env:DOCKER_USER)..." -ForegroundColor Cyan
     $env:DOCKER_PASS | docker login --username $env:DOCKER_USER --password-stdin | Out-Null
@@ -153,9 +202,10 @@ if ([string]::IsNullOrWhiteSpace($jenkinsPass)) {
 
 
 # ==============================================================================
-Write-Host "`n==========================================================" -ForegroundColor Cyan
-Write-Host "PHASE 2: NEXUS REPOSITORY & BINARY UPLOADS" -ForegroundColor Yellow
-Write-Host "==========================================================" -ForegroundColor Cyan
+# PHASE 2: NEXUS REPOSITORY & BINARY UPLOADS
+# ==============================================================================
+Write-Phase "PHASE 2: NEXUS REPOSITORY & BINARY UPLOADS"
+
 $ProgressPreference = 'SilentlyContinue'
 $nexusUrl  = "http://127.0.0.1:8082"
 $repoName  = "raw-binaries"
@@ -257,24 +307,35 @@ $ProgressPreference = 'Continue'
 
 
 # ==============================================================================
-Write-Host "`n==========================================================" -ForegroundColor Cyan
-Write-Host "PHASE 3: KUBERNETES CORE NETWORKING (Ingress-Nginx)" -ForegroundColor Yellow
-Write-Host "==========================================================" -ForegroundColor Cyan
-helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx 2>$null | Out-Null
+# PHASE 3: KUBERNETES CLUSTER VALIDATION & CORE NETWORKING (Ingress-Nginx)
+# ==============================================================================
+Write-Phase "PHASE 3: KUBERNETES CLUSTER VALIDATION & INGRESS-NGINX"
+
+$KubeContext = if ($env:KUBE_CONTEXT) { $env:KUBE_CONTEXT } else { "docker-desktop" }
+kubectl config use-context $KubeContext | Out-Null
+kubectl cluster-info > $null 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Log "❌ Kubernetes cluster ($KubeContext) tidak aktif! Pastikan Kubernetes di Docker Desktop sudah diaktifkan." -ForegroundColor Red
+    exit 1
+}
+Write-Log "✅ Connected to Kubernetes context: $KubeContext" -ForegroundColor Green
+
+helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update | Out-Null
 helm repo update | Out-Null
 helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx `
     --namespace ingress-nginx `
     --create-namespace `
     --set controller.service.type=LoadBalancer `
-    --wait --timeout 180s
+    --wait --timeout 300s
 if ($LASTEXITCODE -ne 0) { Write-Log "❌ Ingress-Nginx deployment failed." -ForegroundColor Red; exit 1 }
-Write-Log "✅ Ingress Nginx ready." -ForegroundColor Green
+Write-Log "✅ Ingress-Nginx Controller ready." -ForegroundColor Green
 
 
 # ==============================================================================
-Write-Host "`n==========================================================" -ForegroundColor Cyan
-Write-Host "PHASE 4: ARGO CD SETUP, CRD FIX & INGRESS" -ForegroundColor Yellow
-Write-Host "==========================================================" -ForegroundColor Cyan
+# PHASE 4: ARGO CD SETUP, CRD FIX & INGRESS
+# ==============================================================================
+Write-Phase "PHASE 4: ARGO CD SETUP, CRD FIX & INGRESS"
+
 kubectl create namespace argocd --dry-run=client -o yaml | kubectl apply -f - | Out-Null
 
 Write-Log "Applying ArgoCD manifests (with Server-Side Apply for CRDs)..." -ForegroundColor Cyan
@@ -321,10 +382,11 @@ Write-Log "✅ ArgoCD successfully configured and exposed at http://argocd.local
 
 
 # ==============================================================================
-Write-Host "`n==========================================================" -ForegroundColor Cyan
-Write-Host "PHASE 5: PGADMIN SETUP ON KUBERNETES" -ForegroundColor Yellow
-Write-Host "==========================================================" -ForegroundColor Cyan
-helm repo add runix https://helm.runix.net 2>$null | Out-Null
+# PHASE 5: PGADMIN SETUP ON KUBERNETES
+# ==============================================================================
+Write-Phase "PHASE 5: PGADMIN SETUP ON KUBERNETES"
+
+helm repo add runix https://helm.runix.net --force-update | Out-Null
 helm repo update | Out-Null
 helm upgrade --install pgadmin runix/pgadmin4 -n default `
     --set env.email="$env:PGADMIN_EMAIL" `
@@ -335,9 +397,10 @@ Write-Log "✅ PGAdmin deployed." -ForegroundColor Green
 
 
 # ==============================================================================
-Write-Host "`n==========================================================" -ForegroundColor Cyan
-Write-Host "PHASE 6: HASHICORP VAULT (Idempotent Deploy, Auto-Unseal & Secret Sync)" -ForegroundColor Yellow
-Write-Host "==========================================================" -ForegroundColor Cyan
+# PHASE 6: HASHICORP VAULT (Idempotent Deploy, Auto-Unseal & Secret Sync)
+# ==============================================================================
+Write-Phase "PHASE 6: HASHICORP VAULT (Idempotent Deploy, Auto-Unseal & Secret Sync)"
+
 $keyFile = Join-Path $ProjectRoot "vault-keys.json"
 
 if ($CleanVault) {
@@ -353,7 +416,7 @@ if ($CleanVault) {
 }
 
 kubectl create namespace vault --dry-run=client -o yaml | kubectl apply -f - | Out-Null
-helm repo add hashicorp https://helm.releases.hashicorp.com 2>$null | Out-Null
+helm repo add hashicorp https://helm.releases.hashicorp.com --force-update | Out-Null
 helm repo update | Out-Null
 
 Write-Log "Ensuring Vault Helm release is deployed..." -ForegroundColor Cyan
@@ -394,10 +457,16 @@ $vaultStatus = ($vaultStatusJson -join "`n") | ConvertFrom-Json
 if (-not $vaultStatus.initialized) {
     Write-Log "⚙️ Initializing Vault (1 Key Share)..." -ForegroundColor Cyan
     kubectl exec -n vault vault-0 -- vault operator init -key-shares=1 -key-threshold=1 -format=json | Out-File -FilePath $keyFile -Encoding utf8
-    Write-Log "✅ Vault initialized & keys saved." -ForegroundColor Green
+    Write-Log "✅ Vault initialized & keys saved to $keyFile." -ForegroundColor Green
 } elseif (-not (Test-Path $keyFile)) {
-    Write-Log "❌ Vault is already initialized, but $keyFile is missing! Run with -CleanVault to reset." -ForegroundColor Red
-    exit 1
+    if (-not [string]::IsNullOrWhiteSpace($env:VAULT_BACKUP_JSON)) {
+        Write-Log "🔄 Restoring missing vault-keys.json from .env backup block..." -ForegroundColor Cyan
+        $env:VAULT_BACKUP_JSON | Out-File -FilePath $keyFile -Encoding utf8
+        Write-Log "✅ Restored $keyFile from .env." -ForegroundColor Green
+    } else {
+        Write-Log "❌ Vault is already initialized, but $keyFile is missing! Run with -CleanVault to reset." -ForegroundColor Red
+        exit 1
+    }
 }
 
 $vaultKeys      = Get-Content $keyFile | ConvertFrom-Json
@@ -425,15 +494,17 @@ if (-not $secretsList.'secret/') {
 
 Write-Log "Storing/syncing service credentials into Vault..." -ForegroundColor Yellow
 $secretsMap = @{
-    "secret/database/postgres"  = @{ username = "postgres"; password = "$env:POSTGRES_PASSWORD" }
-    "secret/pgadmin"            = @{ admin_email = "$env:PGADMIN_EMAIL"; admin_password = "$env:PGADMIN_PASSWORD" }
-    "secret/minio"              = @{ root_user = "$env:MINIO_ROOT_USER"; root_password = "$env:MINIO_ROOT_PASSWORD" }
-    "secret/artemis"            = @{ admin_user = "$env:ARTEMIS_USER"; admin_password = "$env:ARTEMIS_PASSWORD" }
-    "secret/nexus"              = @{ admin_user = "admin"; admin_password = "$env:NEXUS_PASSWORD" }
-    "secret/argocd"             = @{ admin_user = "admin"; admin_password = "$argocdPass" }
-    "secret/jenkins/admin"      = @{ admin_user = "jenkins"; admin_password = "$env:JENKINS_PASSWORD" }
-    "secret/jenkins/github"     = @{ username = "$env:GITHUB_USER"; token = "$env:GITHUB_TOKEN" }
-    "secret/jenkins/dockerhub"  = @{ username = "$env:DOCKER_USER"; password = "$env:DOCKER_PASS" }
+    "secret/database/postgres"        = @{ username = "postgres"; password = "$env:POSTGRES_PASSWORD" }
+    "secret/pgadmin"                  = @{ admin_email = "$env:PGADMIN_EMAIL"; admin_password = "$env:PGADMIN_PASSWORD" }
+    "secret/minio"                    = @{ root_user = "$env:MINIO_ROOT_USER"; root_password = "$env:MINIO_ROOT_PASSWORD" }
+    "secret/artemis"                  = @{ admin_user = "$env:ARTEMIS_USER"; admin_password = "$env:ARTEMIS_PASSWORD" }
+    "secret/nexus"                    = @{ admin_user = "admin"; admin_password = "$env:NEXUS_PASSWORD" }
+    "secret/argocd"                   = @{ admin_user = "admin"; admin_password = "$argocdPass" }
+    "secret/jenkins/admin"            = @{ admin_user = "jenkins"; admin_password = "$env:JENKINS_PASSWORD" }
+    "secret/jenkins/github"           = @{ username = "$env:GITHUB_USER"; token = "$env:GITHUB_TOKEN" }
+    "secret/jenkins/dockerhub"        = @{ username = "$env:DOCKER_USER"; password = "$env:DOCKER_PASS" }
+    "secret/jenkins/telegram"         = @{ bot_token = "$env:TELEGRAM_BOT_TOKEN"; chat_id = "$env:TELEGRAM_CHAT_ID" }
+    "secret/jenkins/github-webhook"   = @{ repo_url = "https://github.com/ku12nia/npm"; webhook_proxy_url = "$env:WEBHOOK_PROXY_URL" }
 }
 foreach ($path in $secretsMap.Keys) {
     $pairs = $secretsMap[$path]
@@ -454,12 +525,13 @@ Write-Log "✅ All credentials successfully synced to Vault." -ForegroundColor G
 
 
 # ==============================================================================
-Write-Host "`n==========================================================" -ForegroundColor Cyan
-Write-Host "PHASE 7: AUTOMATED SONARQUBE CONFIGURATION & TOKEN GENERATION" -ForegroundColor Yellow
-Write-Host "==========================================================" -ForegroundColor Cyan
+# PHASE 7: AUTOMATED SONARQUBE CONFIGURATION & TOKEN GENERATION
+# ==============================================================================
+Write-Phase "PHASE 7: AUTOMATED SONARQUBE CONFIGURATION & TOKEN GENERATION"
+
 $sonarUrl       = "http://localhost:9002"
 $username       = "admin"
-$customPassword = "Kul!kS0narLocal"
+$customPassword = if ($env:SONAR_PASSWORD) { $env:SONAR_PASSWORD } else { "Kul!kS0narLocal" }
 
 Write-Log "Waiting for SonarQube to be ready..." -ForegroundColor Yellow
 $maxRetries = 30
@@ -528,16 +600,381 @@ try {
 
 
 # ==============================================================================
-Write-Host "`n==========================================================" -ForegroundColor Green
-Write-Host "✅ Done! All components successfully installed & configured." -ForegroundColor Green
-Write-Host "==========================================================" -ForegroundColor Green
-Write-Host "ACCESS YOUR SERVICES:"
-Write-Log " - Jenkins     : http://localhost:8080"
-Write-Log "   InitAdmin   : $jenkinsPass (Login: jenkins / jenkins)" -ForegroundColor Green
-Write-Log " - Argo CD     : http://argocd.local (User: admin, Pass: $argocdPass)" -ForegroundColor Green
-Write-Log " - Nexus 3     : http://localhost:8082 (User: admin, Pass: $nexusPass)" -ForegroundColor Green
-Write-Log " - SonarQube   : http://localhost:9002 (User: admin, Pass: $customPassword)" -ForegroundColor Green
-Write-Log " - PostgreSQL  : localhost:5432 (User: postgres, Pass: $($env:POSTGRES_PASSWORD))"
-Write-Log " - PGAdmin     : http://localhost:8081 (User: $($env:PGADMIN_EMAIL), Pass: $($env:PGADMIN_PASSWORD))"
-Write-Log " - Vault       : http://localhost:8200 (Token: $vaultRootToken)" -ForegroundColor Green
-Write-Host "==========================================================" -ForegroundColor Green
+# PHASE 8: OBSERVABILITY STACK (Prometheus + Thanos + MinIO + Grafana)
+# ==============================================================================
+$MonNs            = if ($env:NAMESPACE) { $env:NAMESPACE } else { "monitoring" }
+$MonReleaseMinio  = if ($env:RELEASE_MINIO) { $env:RELEASE_MINIO } else { "minio" }
+$MonMinioImg      = if ($env:MINIO_IMAGE) { $env:MINIO_IMAGE } else { "pgsty/minio:latest" }
+$MonMinioCliImg   = if ($env:MINIO_CLI_IMAGE) { $env:MINIO_CLI_IMAGE } else { "amazon/aws-cli:latest" }
+$MonMinioUser     = if ($env:MINIO_ROOT_USER) { $env:MINIO_ROOT_USER } else { "admin" }
+$MonMinioPass     = if ($env:MINIO_ROOT_PASSWORD) { $env:MINIO_ROOT_PASSWORD } else { "password123" }
+$MonMinioBucket   = if ($env:MINIO_BUCKET) { $env:MINIO_BUCKET } else { "thanos" }
+$MonMinioMemReq   = if ($env:MINIO_MEM_REQUEST) { $env:MINIO_MEM_REQUEST } else { "256Mi" }
+$MonMinioMemLim   = if ($env:MINIO_MEM_LIMIT) { $env:MINIO_MEM_LIMIT } else { "512Mi" }
+
+$MonReleaseProm   = if ($env:RELEASE_PROM) { $env:RELEASE_PROM } else { "kube-prom" }
+$PromReplicas     = if ($env:PROM_REPLICAS) { $env:PROM_REPLICAS } else { "2" }
+$PromRetention    = if ($env:PROM_RETENTION) { $env:PROM_RETENTION } else { "6h" }
+$PromCpuReq       = if ($env:PROM_CPU_REQUEST) { $env:PROM_CPU_REQUEST } else { "250m" }
+$PromMemReq       = if ($env:PROM_MEM_REQUEST) { $env:PROM_MEM_REQUEST } else { "512Mi" }
+$PromCpuLim       = if ($env:PROM_CPU_LIMIT) { $env:PROM_CPU_LIMIT } else { "500m" }
+$PromMemLim       = if ($env:PROM_MEM_LIMIT) { $env:PROM_MEM_LIMIT } else { "1Gi" }
+
+$MonReleaseThanos = if ($env:RELEASE_THANOS) { $env:RELEASE_THANOS } else { "thanos" }
+$ThanosRegistry   = if ($env:THANOS_IMAGE_REGISTRY) { $env:THANOS_IMAGE_REGISTRY } else { "quay.io" }
+$ThanosRepo       = if ($env:THANOS_IMAGE_REPO) { $env:THANOS_IMAGE_REPO } else { "thanos/thanos" }
+$ThanosTag        = if ($env:THANOS_IMAGE_TAG) { $env:THANOS_IMAGE_TAG } else { "v0.37.2" }
+$ThanosQMemReq    = if ($env:THANOS_QUERY_MEM_REQUEST) { $env:THANOS_QUERY_MEM_REQUEST } else { "128Mi" }
+$ThanosQMemLim    = if ($env:THANOS_QUERY_MEM_LIMIT) { $env:THANOS_QUERY_MEM_LIMIT } else { "256Mi" }
+$ThanosSMemReq    = if ($env:THANOS_STORE_MEM_REQUEST) { $env:THANOS_STORE_MEM_REQUEST } else { "512Mi" }
+$ThanosSMemLim    = if ($env:THANOS_STORE_MEM_LIMIT) { $env:THANOS_STORE_MEM_LIMIT } else { "1Gi" }
+$ThanosCMemReq    = if ($env:THANOS_COMPACTOR_MEM_REQUEST) { $env:THANOS_COMPACTOR_MEM_REQUEST } else { "128Mi" }
+$ThanosCMemLim    = if ($env:THANOS_COMPACTOR_MEM_LIMIT) { $env:THANOS_COMPACTOR_MEM_LIMIT } else { "256Mi" }
+
+$HostThanos       = if ($env:HOST_THANOS) { $env:HOST_THANOS } else { "thanos.local" }
+$HostGrafana      = if ($env:HOST_GRAFANA) { $env:HOST_GRAFANA } else { "grafana.local" }
+$HostMinio        = if ($env:HOST_MINIO) { $env:HOST_MINIO } else { "minio.local" }
+$GrafanaPass      = "Not Deployed"
+
+if (-not $SkipMonitoring) {
+    Write-Phase "PHASE 8: OBSERVABILITY STACK (Prometheus + Thanos + MinIO + Grafana)"
+
+    kubectl create namespace $MonNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
+
+    $MonitoringManifestsDir = Join-Path $ProjectRoot "k8s\monitoring"
+    if (-not (Test-Path $MonitoringManifestsDir)) {
+        New-Item -ItemType Directory -Path $MonitoringManifestsDir -Force | Out-Null
+    }
+
+    # 1. Manifest MinIO (Deployment, Service & Bucket Init Job)
+    $MinioManifestPath = Join-Path $MonitoringManifestsDir "minio-stack.yaml"
+    $MinioManifestContent = @"
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: $MonReleaseMinio
+  namespace: $MonNs
+spec:
+  selector:
+    matchLabels:
+      app: $MonReleaseMinio
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: $MonReleaseMinio
+    spec:
+      containers:
+        - name: minio
+          image: $MonMinioImg
+          args:
+            - server
+            - /data
+            - --console-address
+            - ":9001"
+          env:
+            - name: MINIO_ROOT_USER
+              value: "$MonMinioUser"
+            - name: MINIO_ROOT_PASSWORD
+              value: "$MonMinioPass"
+          ports:
+            - containerPort: 9000
+              name: api
+            - containerPort: 9001
+              name: console
+          resources:
+            requests:
+              memory: "$MonMinioMemReq"
+            limits:
+              memory: "$MonMinioMemLim"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: $MonReleaseMinio
+  namespace: $MonNs
+spec:
+  selector:
+    app: $MonReleaseMinio
+  ports:
+    - name: api
+      port: 9000
+      targetPort: 9000
+    - name: console
+      port: 9001
+      targetPort: 9001
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: minio-create-bucket
+  namespace: $MonNs
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: mc
+          image: $MonMinioCliImg
+          env:
+            - name: AWS_ACCESS_KEY_ID
+              value: "$MonMinioUser"
+            - name: AWS_SECRET_ACCESS_KEY
+              value: "$MonMinioPass"
+            - name: AWS_DEFAULT_REGION
+              value: "us-east-1"
+          command:
+            - /bin/sh
+            - -c
+            - |
+              until aws --endpoint-url http://$MonReleaseMinio`:9000 s3 ls; do sleep 2; done;
+              aws --endpoint-url http://$MonReleaseMinio`:9000 s3 mb s3://$MonMinioBucket || true;
+"@
+    Set-Content -Path $MinioManifestPath -Value $MinioManifestContent -Encoding UTF8
+
+    # 2. Secret Object Storage untuk Thanos
+    $ObjstoreSecretPath = Join-Path $MonitoringManifestsDir "thanos-objstore-secret.yaml"
+    $ObjstoreSecretContent = @"
+apiVersion: v1
+kind: Secret
+metadata:
+  name: thanos-objstore-config
+  namespace: $MonNs
+type: Opaque
+stringData:
+  objstore.yml: |
+    type: S3
+    config:
+      bucket: "$MonMinioBucket"
+      endpoint: "$MonReleaseMinio.$MonNs.svc.cluster.local:9000"
+      access_key: "$MonMinioUser"
+      secret_key: "$MonMinioPass"
+      insecure: true
+"@
+    Set-Content -Path $ObjstoreSecretPath -Value $ObjstoreSecretContent -Encoding UTF8
+
+    # 3. Helm Values Kube-Prometheus Stack
+    $PromValuesPath = Join-Path $MonitoringManifestsDir "prom-values.yaml"
+    $PromValuesContent = @"
+nodeExporter:
+  enabled: false
+
+prometheus:
+  prometheusSpec:
+    replicas: $PromReplicas
+    retention: $PromRetention
+    replicaExternalLabelName: "replica"
+    prometheusExternalLabelName: "cluster"
+    externalLabels:
+      cluster: "$KubeContext"
+    resources:
+      requests:
+        cpu: "$PromCpuReq"
+        memory: "$PromMemReq"
+      limits:
+        cpu: "$PromCpuLim"
+        memory: "$PromMemLim"
+    thanos:
+      objectStorageConfig:
+        existingSecret:
+          name: thanos-objstore-config
+          key: objstore.yml
+  thanosService:
+    enabled: true
+  thanosServiceMonitor:
+    enabled: true
+"@
+    Set-Content -Path $PromValuesPath -Value $PromValuesContent -Encoding UTF8
+
+    # 4. Helm Values Thanos
+    $ThanosValuesPath = Join-Path $MonitoringManifestsDir "thanos-values.yaml"
+    $ThanosValuesContent = @"
+global:
+  security:
+    allowInsecureImages: true
+
+image:
+  registry: $ThanosRegistry
+  repository: $ThanosRepo
+  tag: $ThanosTag
+
+existingObjstoreSecret: "thanos-objstore-config"
+
+query:
+  enabled: true
+  dnsDiscovery:
+    enabled: true
+    sidecarsService: "$MonReleaseProm-kube-prometheus-thanos-discovery"
+    sidecarsNamespace: "$MonNs"
+  resources:
+    requests:
+      memory: "$ThanosQMemReq"
+    limits:
+      memory: "$ThanosQMemLim"
+
+queryFrontend:
+  enabled: false
+
+storegateway:
+  enabled: true
+  resources:
+    requests:
+      memory: "$ThanosSMemReq"
+    limits:
+      memory: "$ThanosSMemLim"
+
+compactor:
+  enabled: true
+  retentionResolutionRaw: 30d
+  retentionResolution5m: 90d
+  retentionResolution1h: 1y
+  resources:
+    requests:
+      memory: "$ThanosCMemReq"
+    limits:
+      memory: "$ThanosCMemLim"
+"@
+    Set-Content -Path $ThanosValuesPath -Value $ThanosValuesContent -Encoding UTF8
+
+    # 5. Ingress Manifest untuk Thanos Query, Grafana, dan MinIO Console
+    $IngressPath = Join-Path $MonitoringManifestsDir "monitoring-ingress.yaml"
+    $IngressContent = @"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: monitoring-ingress
+  namespace: $MonNs
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: $HostThanos
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: $MonReleaseThanos-query
+                port:
+                  number: 9090
+    - host: $HostGrafana
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: $MonReleaseProm-grafana
+                port:
+                  number: 80
+    - host: $HostMinio
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: $MonReleaseMinio
+                port:
+                  number: 9001
+"@
+    Set-Content -Path $IngressPath -Value $IngressContent -Encoding UTF8
+    Write-Log "✅ Monitoring YAML manifests generated in $MonitoringManifestsDir." -ForegroundColor Green
+
+    # Deploy MinIO & Secret
+    kubectl delete job minio-create-bucket -n $MonNs --ignore-not-found | Out-Null
+    kubectl apply -f $MinioManifestPath | Out-Null
+    kubectl apply -f $ObjstoreSecretPath | Out-Null
+
+    Write-Log "Waiting for MinIO Pod & bucket '$MonMinioBucket'..." -ForegroundColor Magenta
+    kubectl wait --for=condition=ready pod -l app=$MonReleaseMinio -n $MonNs --timeout=180s
+    kubectl wait --for=condition=complete job/minio-create-bucket -n $MonNs --timeout=180s
+
+    # Helm Repos & Deploy Stack
+    helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update | Out-Null
+    helm repo add bitnami https://charts.bitnami.com/bitnami --force-update | Out-Null
+    helm repo update | Out-Null
+
+    Write-Log "Deploying Kube-Prometheus Stack..." -ForegroundColor Cyan
+    helm upgrade --install $MonReleaseProm prometheus-community/kube-prometheus-stack `
+        --namespace $MonNs `
+        -f $PromValuesPath `
+        --wait --timeout 10m
+
+    Write-Log "Deploying Thanos ($ThanosRegistry/$ThanosRepo`:$ThanosTag)..." -ForegroundColor Cyan
+    helm upgrade --install $MonReleaseThanos bitnami/thanos `
+        --namespace $MonNs `
+        -f $ThanosValuesPath `
+        --wait --timeout 10m
+
+    kubectl delete pod -l app.kubernetes.io/component=storegateway -n $MonNs --ignore-not-found | Out-Null
+    kubectl apply -f $IngressPath | Out-Null
+
+    $GrafanaPassB64   = kubectl get secret -n $MonNs "$MonReleaseProm-grafana" -o jsonpath="{.data.admin-password}"
+    $GrafanaPassBytes = [System.Convert]::FromBase64String($GrafanaPassB64)
+    $GrafanaPass      = [System.Text.Encoding]::UTF8.GetString($GrafanaPassBytes)
+
+    # Sync Grafana password to Vault
+    kubectl exec -n vault vault-0 -- vault kv put secret/grafana admin_user="admin" admin_password="$GrafanaPass" url="http://$HostGrafana" | Out-Null
+    Write-Log "✅ Observability stack deployed & Grafana credentials synced to Vault." -ForegroundColor Green
+} else {
+    Write-Log "⏭️ Skipping Observability Stack (-SkipMonitoring flag active)." -ForegroundColor Yellow
+}
+
+
+# ==============================================================================
+# PHASE 9: WINDOWS HOSTS CONFIGURATION & FINAL SUMMARY
+# ==============================================================================
+Write-Phase "PHASE 9: WINDOWS HOSTS CONFIGURATION & ACCESS SUMMARY"
+
+$HostsFile    = "C:\Windows\System32\drivers\etc\hosts"
+$LocalDomains = @("argocd.local")
+if (-not $SkipMonitoring) {
+    $LocalDomains += @($HostThanos, $HostGrafana, $HostMinio)
+}
+
+$HostsContent   = Get-Content $HostsFile -Raw
+$MissingDomains = $LocalDomains | Where-Object { $HostsContent -notmatch [regex]::Escape($_) }
+
+if ($MissingDomains.Count -gt 0) {
+    $NewEntry = "127.0.0.1 $($MissingDomains -join ' ')"
+    try {
+        Add-Content -Path $HostsFile -Value "`n$NewEntry" -ErrorAction Stop
+        ipconfig /flushdns | Out-Null
+        Write-Log "✅ Added '$NewEntry' to Windows hosts file." -ForegroundColor Green
+    } catch {
+        Write-Log "⚠️ Failed to update $HostsFile (requires Administrator). Run manually in Admin PowerShell:" -ForegroundColor Yellow
+        Write-Host "    Add-Content -Path `"$HostsFile`" -Value `"`n$NewEntry`"" -ForegroundColor White
+    }
+} else {
+    Write-Log "✅ All local domains are already configured in Windows hosts file." -ForegroundColor Green
+}
+
+Write-Host "`n==================================================================" -ForegroundColor Green
+Write-Host " ✅ DONE! ALL DEVOPS & MONITORING COMPONENTS INSTALLED!" -ForegroundColor Green
+Write-Host "==================================================================" -ForegroundColor Green
+Write-Host "ACCESS YOUR SERVICES:" -ForegroundColor White
+Write-Log " - Jenkins         : http://localhost:8080"
+Write-Log "   InitAdmin       : $jenkinsPass (Login: jenkins / jenkins)" -ForegroundColor Green
+Write-Log " - Argo CD         : http://argocd.local (User: admin, Pass: $argocdPass)" -ForegroundColor Green
+Write-Log " - Nexus 3         : http://localhost:8082 (User: admin, Pass: $nexusPass)" -ForegroundColor Green
+Write-Log " - SonarQube       : http://localhost:9002 (User: admin, Pass: $customPassword)" -ForegroundColor Green
+Write-Log " - PostgreSQL      : localhost:5432 (User: postgres, Pass: $($env:POSTGRES_PASSWORD))"
+Write-Log " - PGAdmin         : http://localhost:8081 (User: $($env:PGADMIN_EMAIL), Pass: $($env:PGADMIN_PASSWORD))"
+Write-Log " - HashiCorp Vault : http://localhost:8200 (Token: $vaultRootToken)" -ForegroundColor Green
+if (-not $SkipMonitoring) {
+    Write-Log " - Thanos Query UI : http://$HostThanos" -ForegroundColor Cyan
+    Write-Log " - Grafana UI      : http://$HostGrafana (User: admin | Pass: $GrafanaPass)" -ForegroundColor Cyan
+    Write-Log " - MinIO (Thanos)  : http://$HostMinio (User: $MonMinioUser | Pass: $MonMinioPass)" -ForegroundColor Cyan
+    Write-Log " - Grafana Prom DS : http://$MonReleaseThanos-query.$MonNs.svc.cluster.local:9090" -ForegroundColor DarkCyan
+}
+Write-Host "==================================================================" -ForegroundColor Green

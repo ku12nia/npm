@@ -3,6 +3,7 @@
 ![Kubernetes](https://img.shields.io/badge/Kubernetes-GitOps-blue?logo=kubernetes)
 ![Docker](https://img.shields.io/badge/Docker-Desktop-2496ED?logo=docker)
 ![Vagrant](https://img.shields.io/badge/Vagrant-Virtualization-1563FF?logo=vagrant)
+![Terraform](https://img.shields.io/badge/Terraform-Infrastructure-7B42BC?logo=terraform)
 ![Nexus](https://img.shields.io/badge/Nexus-Repository-1B1C1D?logo=sonatype)
 ![SonarQube](https://img.shields.io/badge/SonarQube-Security-4E9BCD?logo=sonarqube)
 ![Postgres](https://img.shields.io/badge/PostgreSQL-Database-336791?logo=postgresql)
@@ -12,7 +13,7 @@
 ![Artemis](https://img.shields.io/badge/ActiveMQ_Artemis-Message_Broker-D22128?logo=apache&logoColor=white)
 [![LinkedIn](https://img.shields.io/badge/Connect-LinkedIn-0A66C2?logo=linkedin)](https://www.linkedin.com/in/dedimohammadkurnia/)
 
-This repository provides a ready-to-use **Full-Stack Local DevOps & GitOps** ecosystem. It integrates a modern CI/CD pipeline using Jenkins, static code analysis for security with **SonarQube**, local database management (PostgreSQL + pgAdmin), HashiCorp Vault for automated secrets management, monitoring with Prometheus & Grafana, message brokering with ActiveMQ, object storage with MinIO, a local artifactory via **Sonatype Nexus 3**, and automated deployments to Kubernetes using **ArgoCD** following the **App of Apps** pattern. 
+This repository provides a ready-to-use **Full-Stack Local DevOps & GitOps** ecosystem. It integrates a modern CI/CD pipeline using Jenkins, static code analysis for security with **SonarQube**, local database management (PostgreSQL + pgAdmin), HashiCorp Vault for automated secrets management, **HashiCorp Terraform** for infrastructure automation tooling, monitoring with Prometheus & Grafana, message brokering with ActiveMQ, object storage with MinIO, a local artifactory via **Sonatype Nexus 3**, and automated deployments to Kubernetes using **ArgoCD** following the **App of Apps** pattern. 
 
 The infrastructure is highly flexible and can be run either completely isolated inside an **Ubuntu Linux Virtual Machine (via Vagrant)** or natively on **Host Docker Desktop (Windows/macOS)**.
 
@@ -20,16 +21,17 @@ The infrastructure is highly flexible and can be run either completely isolated 
 
 ## 🏗️ Architecture & Ecosystem
 
-This project applies the principle of **Separation of Concerns**, splitting the infrastructure between core Docker Compose services and Kubernetes (K3s) deployments:
+This project applies the principle of **Separation of Concerns**, splitting the infrastructure between core Docker Compose services and Kubernetes (K3s) deployments, backed by robust automation tools (Helm, Terraform, and kubectl):
 
-### 1. Core Services (Docker Compose)
-These components run directly on the Docker engine to provide stable base services:
+### 1. Core Services (Docker Compose & Tooling)
+These components run directly on the host or Docker engine to provide stable base services and CLI tooling:
 - **Jenkins (CI Server):** Manages automated pipelines handling checkout, static code analysis, unit testing via Docker, building Docker images, pushing to Docker Hub, and updating environment-specific Helm manifests in Git.
-  * *Hybrid Build Approach:* Uses a dual-Dockerfile setup (`Dockerfile.win` for the Windows Host workflow and `Dockerfile.jenkins.vagrant` for the Linux VM workflow) to resolve OS-specific DNS (`host.docker.internal`) and offline binary dependencies flawlessly.
+  * *Hybrid Build Approach:* Uses a dual-Dockerfile setup (`Dockerfile.win` for the Windows Host workflow and `Dockerfile.linux` for the Linux VM workflow) to resolve OS-specific DNS (`host.docker.internal`) and offline binary dependencies flawlessly.
 - **SonarQube (Static Analysis):** Performs Static Application Security Testing (SAST) and code quality checks to enforce Quality Gates before Docker images are built.
 - **Sonatype Nexus 3 (Artifactory):** Serves as a local repository manager (`raw-binaries`) hosting static binary files (such as `kubectl`, `argocd`, `buildx`, `docker.tgz`, and `sonar-scanner`). Uploads are automatically executed near the end of initialization to prevent boot timeouts.
 - **PostgreSQL (Database):** Serves as the primary relational database system for application workloads and SonarQube backend.
 - **MinIO (Object Storage):** Provides S3-compatible local object storage for file uploads, backups, and artifact storage.
+- **HashiCorp Terraform & Helm CLI:** Automatically checked and provisioned via installation scripts (`winget` / package managers) to prepare the environment for infrastructure and cluster deployments.
 
 ### 2. Kubernetes Services (K3s)
 These components run inside the Kubernetes cluster to mimic production-grade orchestration:
@@ -45,38 +47,38 @@ These components run inside the Kubernetes cluster to mimic production-grade orc
 
 ```text
 📦 npm
- ┣ 📂 ci                   
- ┃ ┗ 📜 Jenkinsfile        
- ┣ 📂 config               
- ┃ ┣ 📜 docker-compose.yml   
- ┃ ┣ 📜 Dockerfile.win         # Jenkins Dockerfile for Windows Host workflow
- ┃ ┣ 📜 Dockerfile.linux       # Jenkins Dockerfile for Linux Host workflow
- ┃ ┣ 📜 get-docker.sh 
- ┃ ┣ 📜 postgres17-connect.json
- ┃ ┗ 📜 prometheus.yml
+ ┣ 📜 Jenkinsfile             # Pipeline script (moved to root or configured via Script Path)
+ ┣ 📂 config                  # Local infrastructure & supporting compose files
+ ┃ ┣ 📜 docker-compose.yml    # Local services stack (Jenkins, Smee, etc.)
+ ┃ ┣ 📜 Dockerfile.win        # Jenkins Dockerfile for Windows Host workflow
+ ┃ ┣ 📜 Dockerfile.linux      # Jenkins Dockerfile for Linux Host workflow
+ ┃ ┣ 📜 get-docker.sh         # Docker installation helper script
+ ┃ ┣ 📜 postgres17-connect.json # Database configuration reference
+ ┃ ┗ 📜 prometheus.yml        # Prometheus monitoring configuration
  ┣ 📂 k8s
- ┃ ┣ 📜 argocd.yaml            # ArgoCD Ingress, RBAC, & Root App
- ┃ ┣ 📂 argocd-apps        
- ┃ ┃ ┗ 📜 node-app-dev.yaml
- ┃ ┗ 📂 helm-chart
- ┃    ┣ 📂 templates        
- ┃    ┣ 📜 Chart.yaml
- ┃    ┣ 📜 values-dev.yaml     # Environment specific values
- ┃    ┣ 📜 values-staging.yaml
- ┃    ┗ 📜 values-prod.yaml
- ┣ 📂 scripts              
- ┃ ┣ 📂 bash
- ┃ ┃ ┣ 📜 install.sh           # Automated K3s, Docker, & Vault setup script (Linux/Vagrant)
- ┃ ┃ ┣ 📜 teardown.sh          # Environment cleanup script
- ┃ ┃ ┗ 📜 Vagrantfile          # VM Configuration & Port Forwarding
- ┃ ┗ 📂 powershell
- ┃   ┣ 📜 install.ps1          # Automated setup script (Windows Docker Desktop)
- ┃   ┗ 📜 uninstall.ps1        
- ┣ 📂 src                  
- ┃ ┣ 📜 index.js, package.json
- ┃ ┣ 📜 index.test.js          # Jest unit test
- ┃ ┗ 📜 Dockerfile         
- ┗ 📜 .env                     # MUST be created before running installation scripts
+ ┃ ┣ 📂 argocd                # Centralized ArgoCD configuration directory
+ ┃ ┃ ┣ 📜 argocd.yaml         # ArgoCD Ingress, RBAC, and core components
+ ┃ ┃ ┗ 📜 applications.yaml   # Consolidated ArgoCD apps (dev, staging, prod)
+ ┃ ┗ 📂 helm-chart            # Main application Helm Chart
+ ┃   ┣ 📂 templates           # Kubernetes manifests templates
+ ┃   ┣ 📜 Chart.yaml          # Helm chart metadata
+ ┃   ┣ 📜 values-dev.yaml     # Development environment values
+ ┃   ┣ 📜 values-staging.yaml # Staging environment values
+ ┃   ┗ 📜 values-prod.yaml    # Production environment values
+ ┣ 📂 scripts
+ ┃ ┣ 📂 bash                  # Linux / Vagrant automated setup & teardown scripts
+ ┃ ┃ ┣ 📜 install.sh          # Automated K3s, Docker, Terraform & Vault setup script (Linux/Vagrant)
+ ┃ ┃ ┣ 📜 teardown.sh         # Environment cleanup script
+ ┃ ┃ ┗ 📜 Vagrantfile         # VM Configuration & Port Forwarding
+ ┃ ┗ 📂 powershell            # Windows PowerShell installation & utility scripts
+ ┃   ┣ 📜 install.ps1         # Automated setup script (Windows Docker Desktop)
+ ┃   ┗ 📜 uninstall.ps1 
+ ┣ 📂 src                     # Node.js application source code & container definition
+ ┃ ┣ 📜 index.js              # Application entry point
+ ┃ ┣ 📜 index.test.js         # Jest unit tests
+ ┃ ┣ 📜 package.json          # Node dependencies and scripts
+ ┃ ┗ 📜 Dockerfile            # Application container image build file
+ ┗ 📜 .env                    # Local environment variables file (required for setup scripts)
 ```
 
 ---
@@ -151,6 +153,30 @@ git commit -m "fix(security): sanitize exposed secrets"
 git push
 ```
 
+🔑 **Troubleshooting Windows Git Credential Conflicts:**
+If you encounter an issue where a commit or push incorrectly uses a teammate's account credentials due to stale cache in the Windows Credential Manager, clear and reset your credentials by following these steps:
+
+1. **Clear old generic credentials from Windows Credential Manager:**
+   ```powershell
+   cmdkey /delete:LegacyGeneric:target=git:https://github.com
+   ```
+
+2. **Re-authenticate via GitHub CLI (`gh`):**
+   ```bash
+   echo "ghp_TOKEN_BARU_ANDA" | gh auth login --with-token
+   ```
+
+🌿 **Resolving "Detached HEAD" Push Issues:**
+If you accidentally made commits while in a detached HEAD state and `git push origin dev` throws a `fatal: You are not currently on a branch` error, save your changes by creating a temporary branch and pushing it to remote `dev`:
+```powershell
+git checkout -b temp-dev
+git push origin temp-dev:dev
+
+# Switch back to local dev branch
+git checkout dev
+git pull origin dev
+```
+
 ---
 
 ## 🚀 Step-by-Step Installation
@@ -215,7 +241,7 @@ Regardless of the installation method (Vagrant or Host Docker), services are map
 
 - **Jenkins:** `http://localhost:8080` (User: `jenkins`, Pass: `jenkins`)
   - Configured Credentials Store: `dockerhub-creds`, `github-creds`, `argocd-creds`.
-- **SonarQube:** `http://localhost:9000` (User: `admin`, Pass: `admin`)
+- **SonarQube:** `http://localhost:9000` (User: `admin`, PassDefault: `admin`, PassCustom: `Kul!kS0narLocal`)
 - **Nexus 3:** `http://localhost:8082` (User: `admin`, Pass: `P4ssw0rdNexus`)
 - **ArgoCD Dashboard:** `http://argocd.local` (User: `admin`, Pass: `P4ssw0rdArgoCD`)
 - **HashiCorp Vault:** `http://localhost:8200` 
@@ -223,9 +249,16 @@ Regardless of the installation method (Vagrant or Host Docker), services are map
 - **Grafana:** `http://grafana.local` (User: `admin`, Password extracted dynamically from K8s secret)
 - **Prometheus:** `http://localhost:9090`
 - **ActiveMQ Artemis:** `http://localhost:8161` (User: `admin`, Pass: `artemisadmin`)
-- **pgAdmin:** `http://localhost:8081` (User: `dedimk.devops@gmail.com`, Pass: `pgadmin-local`)
-- **PostgreSQL:** `localhost:5432` (User: `postgres`, Pass: `pg-local`)
+- **pgAdmin (Helm / Kubernetes):** `http://localhost:8081` (User: `dedimk.devops@gmail.com`, Pass: `pgadmin-local`)
+- **PostgreSQL (Docker Desktop):** `localhost:5432` (User: `postgres`, Pass: `pg-local`)
 - **MinIO:** `http://localhost:9001` (User: `admin`, Pass: `minioadmin`)
+
+---
+
+## 💡 Important Note: Remote Connection from Kubernetes pgAdmin to Docker PostgreSQL
+Because pgAdmin is deployed inside **Kubernetes (Helm)** and PostgreSQL runs on **Docker Desktop**, standard `localhost` or `127.0.0.1` configuration inside pgAdmin will result in a `Connection Refused` error. 
+
+* **The Fix:** When registering the PostgreSQL server inside the pgAdmin UI, use your active Host machine's local IPv4 address (e.g., `192.168.0.136` obtained via `ipconfig`) instead of `localhost`. Ensure Docker Desktop is running and port `5432` is correctly mapped.
 
 ---
 
@@ -338,6 +371,7 @@ sudo bash /workspace/scripts/bash/teardown.sh
 ### For Windows PowerShell Users:
 To teardown Kubernetes deployments and Docker containers from the host OS:
 ```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 cd scripts\powershell
 .\uninstall.ps1
 ```
