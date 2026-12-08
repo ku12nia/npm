@@ -208,18 +208,18 @@ sed -i -e 's/\r$//' install.sh
 
 ## 🌐 Accessing Services & Auto-Seeded Credentials
 
-| Service | Endpoint | Default / Configured Credentials |
-| :--- | :--- | :--- |
-| **Jenkins** | `http://localhost:8080` | User: `jenkins` / Pass: `jenkins` (or `initialAdminPassword`) |
-| **ArgoCD UI** | `http://argocd.local` | User: `admin` / Pass: `P4ssw0rdArgoCD` |
-| **Nexus 3** | `http://localhost:8082` | User: `admin` / Pass: `P4ssw0rdNexus` |
-| **SonarQube** | `http://localhost:9002` | User: `admin` / Pass: `Kul!kS0narLocal` |
-| **HashiCorp Vault** | `http://localhost:8200` | Root Token stored in `vault-keys.json` & printed in terminal |
-| **PostgreSQL** | `localhost:5432` | User: `postgres` / Pass: `pg-local` |
-| **pgAdmin 4** | `http://localhost:8081` | User: `dedimk.devops@gmail.com` / Pass: `pgadmin-local` |
-| **Grafana UI** | `http://grafana.local` | User: `admin` / Pass: Auto-extracted from K8s secret & Vault |
-| **Thanos Query UI** | `http://thanos.local` | Internal Data Source: `http://thanos-query.monitoring.svc.cluster.local:9090` |
-| **MinIO Console** | `http://minio.local` | User: `admin` / Pass: `password123` |
+| Service             | Endpoint                | Default / Configured Credentials
+| ------------------- | ----------------------- | :-------------------------------
+| **Jenkins**         | `http://localhost:8080` | User: `jenkins` / Pass: `P4ssw0rdJenk!ns` (or `initialAdminPassword`)
+| **PostgreSQL**      | `localhost:5432`        | User: `postgres` / Pass: `pg-local`
+| **pgAdmin 4**       | `http://localhost:8081` | User: `dedimk.devops@gmail.com` / Pass: `pgadmin-local`
+| **Nexus 3**         | `http://localhost:8082` | User: `admin` / Pass: `P4ssw0rdNexus`
+| **HashiCorp Vault** | `http://localhost:8200` | Root Token stored in `vault-keys.json` & printed in terminal
+| **SonarQube**       | `http://localhost:9002` | User: `admin` / Pass: `Kul!kS0narLocal`
+| **ArgoCD UI**       | `http://argocd.local`   | User: `admin` / Pass: `P4ssw0rdArgoCD`
+| **Grafana UI**      | `http://grafana.local`  | User: `admin` / Pass: Auto-extracted from K8s secret & Vault
+| **Thanos Query UI** | `http://thanos.local`   | Internal Data Source: `http://thanos-query.monitoring.svc.cluster.local:9090`
+| **MinIO Console**   | `http://minio.local`    | User: `admin` / Pass: `P4ssw0rdMinIO`
 
 > **💡 Tip (Connecting Kubernetes pgAdmin to Docker PostgreSQL):** Because pgAdmin runs inside Kubernetes while PostgreSQL runs on Docker Desktop, use your host machine's local IPv4 address (e.g., `192.168.x.x` from `ipconfig`) instead of `localhost` when adding the server in pgAdmin.
 
@@ -261,6 +261,22 @@ echo "ghp_YOUR_NEW_TOKEN" | gh auth login --with-token
 ### CI/CD Multi-Environment Promotion
 - **`dev` (`nodePort: 30001`):** Builds Docker image (`01-dev`), runs unit tests & SonarQube scan, pushes to Docker Hub, and updates `values-dev.yaml`.
 - **`staging` (`nodePort: 30002`) & `prod` (`nodePort: 30000`):** Re-tags verified dev images (`IMAGE_TAG_TO_PROMOTE`) without rebuilding, gated by manual approval for Production.
+
+---
+
+## 🛠 Troubleshooting & Optimasi Resource (VmmemWSL RAM / Disk 99%)
+
+Running the entire JVM stack (Jenkins, SonarQube, Nexus) alongside Kubernetes, Prometheus, and Thanos on a single local machine can cause VmmemWSL to run out of RAM and experience swap thrashing—leading to disk usage reaching 99% or causing the API server at 127.0.0.1:6443 to encounter TLS handshake timeouts.
+
+### CI/CD Multi-Environment Promotion
+- **Create or edit the file `C:\Users\<USER>\.wslconfig` to prevent WSL2 from consuming all of Windows' memory and to limit swap activity to the disk:
+```TOML
+[wsl2]
+memory=8GB
+processors=4
+swap=2GB
+pageReporting=true
+```
 
 ---
 
