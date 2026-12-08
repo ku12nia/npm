@@ -212,8 +212,14 @@ if ($K8sAvailable) {
     Invoke-HelmUninstallFast -ReleaseName "pgadmin" -Namespace "default"
     Invoke-HelmUninstallFast -ReleaseName "artemis" -Namespace "artemis"
 
-    kubectl delete mutatingwebhookconfiguration,validatingwebhookconfiguration -l app.kubernetes.io/name=vault --ignore-not-found=true 2>$null | Out-Null
-    kubectl delete clusterrole,clusterrolebinding -l app.kubernetes.io/name=vault --ignore-not-found=true 2>$null | Out-Null
+    # Hapus cluster-scoped webhooks & RBAC Vault secara eksplisit agar tidak memicu konflik caBundle saat reinstall
+    kubectl delete mutatingwebhookconfiguration vault-agent-injector-cfg --ignore-not-found=true --wait=false 2>$null | Out-Null
+    kubectl delete validatingwebhookconfiguration vault-agent-injector-cfg --ignore-not-found=true --wait=false 2>$null | Out-Null
+    kubectl delete mutatingwebhookconfiguration,validatingwebhookconfiguration -l app.kubernetes.io/name=vault --ignore-not-found=true --wait=false 2>$null | Out-Null
+    kubectl delete mutatingwebhookconfiguration,validatingwebhookconfiguration -l app.kubernetes.io/name=vault-agent-injector --ignore-not-found=true --wait=false 2>$null | Out-Null
+    kubectl delete clusterrole,clusterrolebinding -l app.kubernetes.io/name=vault --ignore-not-found=true --wait=false 2>$null | Out-Null
+    kubectl delete clusterrole,clusterrolebinding -l app.kubernetes.io/name=vault-agent-injector --ignore-not-found=true --wait=false 2>$null | Out-Null
+
     Remove-NamespaceForce -NsName "vault"
     Remove-NamespaceForce -NsName "artemis"
     Write-Log "[OK] Vault, legacy PGAdmin & Artemis cleanup completed." -ForegroundColor Green
@@ -248,7 +254,7 @@ Write-Phase "PHASE 4: REMOVING INGRESS-NGINX CONTROLLER"
 if (-not $KeepIngress) {
     if ($K8sAvailable) {
         Invoke-HelmUninstallFast -ReleaseName "ingress-nginx" -Namespace "ingress-nginx"
-        kubectl delete validatingwebhookconfiguration ingress-nginx-admission --ignore-not-found=true 2>$null | Out-Null
+        kubectl delete validatingwebhookconfiguration ingress-nginx-admission --ignore-not-found=true --wait=false 2>$null | Out-Null
         Remove-NamespaceForce -NsName "ingress-nginx"
     }
     Write-Log "[OK] Ingress-Nginx cleanup completed." -ForegroundColor Green
@@ -282,8 +288,10 @@ if (Get-Command docker -ErrorAction SilentlyContinue) {
     $composeFile = Join-Path $ProjectRoot "config\docker-compose.yml"
     if (Test-Path $composeFile) {
         Write-Log "Stopping Docker Compose stack from $ProjectRoot..." -ForegroundColor Cyan
-        docker compose -f $composeFile --project-directory $ProjectRoot -p "npm-cicd" down --remove-orphans 2>$null | Out-Null
-        docker compose -f $composeFile --project-directory $ProjectRoot -p "config" down --remove-orphans 2>$null | Out-Null
+        $defaultProjName = Split-Path $ProjectRoot -Leaf
+        foreach ($projName in @($defaultProjName, "npm-cicd", "config") | Select-Object -Unique) {
+            docker compose -f $composeFile --project-directory $ProjectRoot -p $projName down --remove-orphans 2>$null | Out-Null
+        }
         Write-Log "[OK] Docker Compose containers stopped (volumes preserved)." -ForegroundColor Green
     }
     docker logout 2>$null | Out-Null
