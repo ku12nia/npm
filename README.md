@@ -269,13 +269,14 @@ echo "ghp_YOUR_NEW_TOKEN" | gh auth login --with-token
 Running the entire JVM stack (Jenkins, SonarQube, Nexus) alongside Kubernetes, Prometheus, and Thanos on a single local machine can cause VmmemWSL to run out of RAM and experience swap thrashing—leading to disk usage reaching 99% or causing the API server at 127.0.0.1:6443 to encounter TLS handshake timeouts.
 
 ### CI/CD Multi-Environment Promotion
-- **Create or edit the file `C:\Users\<USER>\.wslconfig` to prevent WSL2 from consuming all of Windows' memory and to limit swap activity to the disk:
+- Create or edit the file `C:\Users\<USER>\.wslconfig` to prevent WSL2 from consuming all of Windows memory and to limit swap activity to the disk:
 ```TOML
 [wsl2]
-memory=8GB
+memory=6GB
 processors=4
-swap=2GB
+swap=1GB
 pageReporting=true
+autoMemoryReclaim=gradual
 ```
 
 ---
