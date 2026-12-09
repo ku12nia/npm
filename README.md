@@ -289,6 +289,102 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 ---
 
+---
+
+## 💡 Important Note: Remote Connection from Kubernetes pgAdmin to Docker PostgreSQL
+Because pgAdmin is deployed inside **Kubernetes (Helm)** and PostgreSQL runs on **Docker Desktop**, standard `localhost` or `127.0.0.1` configuration inside pgAdmin will result in a `Connection Refused` error. 
+
+* **The Fix:** When registering the PostgreSQL server inside the pgAdmin UI, use your active Host machine's local IPv4 address (e.g., `192.168.0.136` obtained via `ipconfig`) instead of `localhost`. Ensure Docker Desktop is running and port `5432` is correctly mapped.
+
+---
+
+## 🔐 Automated Vault Secrets Structure
+
+The automated setup populates Vault KV Engine (`secret/`) with the following schema:
+
+```text
+secret/
+ ┣ 📂 database/postgres  -> { username, password }
+ ┣ 📂 pgadmin           -> { admin_email, admin_password }
+ ┣ 📂 minio             -> { root_user, root_password }
+ ┣ 📂 artemis           -> { admin_user, admin_password }
+ ┣ 📂 nexus             -> { admin_user, admin_password }
+ ┣ 📂 argocd            -> { admin_user, admin_password }
+ ┣ 📂 grafana           -> { admin_user, admin_password }
+ ┣ 📂 sonarqube         -> { admin_user, admin_password }
+ ┣ 📂 jenkins/
+ ┃ ┣ 📜 admin           -> { admin_user, admin_password }
+ ┃ ┣ 📜 github          -> { username, token }
+ ┃ ┗ 📜 dockerhub       -> { username, password }
+```
+
+---
+
+## 🛠 Troubleshooting & Operations Guide
+
+### 1. Automated Vault Re-initialization & Unseal
+If Vault pods restart, the installation scripts automatically read `vault-keys.json` to execute the unseal operation.
+* **Force Reset Vault:** To wipe and re-create Vault cleanly:
+  ```bash
+  helm uninstall vault -n vault --no-hooks --ignore-not-found
+  kubectl delete namespace vault --force --grace-period=0
+  rm vault-keys.json
+  ```
+
+### 2. Offline Mitigation & Local Artifactory (Nexus)
+To prevent network timeouts (e.g., connection refused or HTTP 000 errors) during Jenkins image builds:
+* The installation scripts leverage the Nexus REST API to automatically create a `raw-binaries` repository near the end of environment initialization. 
+* Local binary files (e.g., `kubectl`, `docker.tgz`, `sonar-scanner-cli-5.0.1.3006-linux.zip`) stored in the `bin/` folder are uploaded automatically to speed up Jenkins agent provisioning.
+
+### 3. CI/CD Strategy: Image Promotion & Multi-Environment
+To maintain production stability, the pipeline follows the **Build Once, Deploy Anywhere** pattern:
+* **Dev Environment (`dev`):** Jenkins checks out source code, runs unit tests, analyzes code via SonarQube, builds the Docker image (e.g. `01-dev`), pushes to Docker Hub, and updates `values-dev.yaml`.
+* **Staging / Production (`staging` / `prod`):** **No rebuilds allowed.** Pipeline accepts `IMAGE_TAG_TO_PROMOTE` (e.g. `01-dev`), pulls the stable image, re-tags it (e.g. `01-staging` or `01-prod`), and updates `values-staging.yaml` / `values-prod.yaml`.
+* **Production Gate:** Pipeline enforces a manual **Approval Gate** before deploying to Production.
+* **NodePort Allocation:** To prevent port collision, ports are segmented in values files:
+  - Dev: `nodePort: 30001`
+  - Staging: `nodePort: 30002`
+  - Production: `nodePort: 30000`
+
+### 4. Resolving ArgoCD OutOfSync & Kubernetes Deployment Errors
+
+#### A. Error: `spec.selector: field is immutable`
+* **Fix (Pipeline-level):** Pass `--replace` or `--sync-option Replace=true` during ArgoCD CLI sync execution:
+  ```bash
+  argocd app sync node-app-dev --replace
+  ```
+
+#### B. Error: `namespaces "dev-apps" not found`
+* **Fix:** Enforce automated namespace creation during ArgoCD application registration:
+  ```bash
+  argocd app create node-app-dev \
+    --sync-option CreateNamespace=true \
+    --upsert
+  ```
+
+### 5. Resolving Jenkins Test & Build Counter Issues
+If build numbers get out of sync or you need to reset back to `#01-dev`:
+1. Open **Jenkins -> Manage Jenkins -> Script Console**.
+2. Run script to clear build history and reset counter:
+   ```groovy
+   def job = Jenkins.instance.getItem("npm-cicd")
+   job.builds.each { it.delete() }
+   job.nextBuildNumber = 1
+   job.saveNextBuildNumber()
+   println "Build history cleared. Next build will start at #1"
+   ```
+
+### 6. Docker & System Maintenance
+```bash
+# Clean unused containers, networks, and images
+docker system prune -a --volumes
+
+# Reset WSL2 Networking (For Windows Docker Desktop users experiencing SSL Timeout)
+wsl --shutdown
+```
+
+---
+
 ## 🔧 Troubleshooting & Resource Optimization
 
 ### Optimizing VmmemWSL Memory & Disk Usage
@@ -308,6 +404,58 @@ If Git pushes authenticate with a cached account in Windows Credential Manager:
 ```powershell
 cmdkey /delete:LegacyGeneric:target=git:https://github.com
 echo "ghp_YOUR_NEW_TOKEN" | gh auth login --with-token
+```
+
+---
+
+## 🛠 Git Version Control Guide
+
+Set up local Git credentials before making commits:
+
+```bash
+git config --global user.name "Dedi Mohammad Kurnia"
+git config --global user.email "dedimk.devops@gmail.com"
+```
+
+Standard Commit & Push Workflow:
+```bash
+git status
+git add .
+git commit -m "feat(ci): refactor pipeline for multi-environment image promotion"
+git push origin dev
+```
+
+🚨 **Handling Accidental Credentials Exposure:**
+If GitHub Push Protection blocks your commit:
+```bash
+git reset --soft origin/main
+git add .
+git commit -m "fix(security): sanitize exposed secrets"
+git push
+```
+
+🔑 **Troubleshooting Windows Git Credential Conflicts:**
+If you encounter an issue where a commit or push incorrectly uses a teammate's account credentials due to stale cache in the Windows Credential Manager, clear and reset your credentials by following these steps:
+
+1. **Clear old generic credentials from Windows Credential Manager:**
+   ```powershell
+   cmdkey /delete:LegacyGeneric:target=git:https://github.com
+   ```
+
+2. **Re-authenticate via GitHub CLI (`gh`):**
+   ```bash
+   echo "ghp_TOKEN_BARU_ANDA" | gh auth login --with-token
+   ```
+
+🌿 **Resolving "Detached HEAD" Push Issues:**
+If you accidentally made commits while in a detached HEAD state and `git push origin dev` throws a `fatal: You are not currently on a branch` error, save your changes by creating a temporary branch and pushing it to remote `dev`:
+```powershell
+git checkout -b temp-dev
+git push origin temp-dev:dev
+
+# Switch back to local dev branch
+git checkout dev
+git pull origin dev
 ```
 
 ---
