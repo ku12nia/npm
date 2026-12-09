@@ -492,17 +492,19 @@ Write-Log "[OK] PGAdmin deployed in namespace '$MonNs' (http://localhost:8081)."
 # ==============================================================================
 Write-Phase "PHASE 6: HASHICORP VAULT"
 
-$keyFile = Join-Path$ProjectRoot "vault-keys.json"
+$keyFile = Join-Path $ProjectRoot "vault-keys.json"
 
-if ($CleanVault) {$prevPref = $ErrorActionPreference$ErrorActionPreference = "Continue"
+if ($CleanVault) {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     $null = cmd /c "helm uninstall vault -n vault --no-hooks 2>nul"
     $null = cmd /c "kubectl delete namespace vault --ignore-not-found=true --wait=true --timeout=120s 2>nul"
     $null = cmd /c "kubectl delete mutatingwebhookconfiguration vault-agent-injector-cfg --ignore-not-found=true 2>nul"
     $null = cmd /c "kubectl delete validatingwebhookconfiguration vault-agent-injector-cfg --ignore-not-found=true 2>nul"
     $null = cmd /c "kubectl delete mutatingwebhookconfiguration,validatingwebhookconfiguration -l app.kubernetes.io/name=vault --ignore-not-found=true 2>nul"
     $null = cmd /c "kubectl delete clusterrole,clusterrolebinding -l app.kubernetes.io/name=vault --ignore-not-found=true 2>nul"
-    $ErrorActionPreference =$prevPref
-    if (Test-Path $keyFile) { Remove-Item$keyFile -Force -ErrorAction SilentlyContinue }
+    $ErrorActionPreference = $prevPref
+    if (Test-Path $keyFile) { Remove-Item $keyFile -Force -ErrorAction SilentlyContinue }
 }
 
 kubectl create namespace vault --dry-run=client -o yaml | kubectl apply -f - | Out-Null
@@ -539,12 +541,12 @@ $vaultStatus     = ($vaultStatusJson -join "`n") | ConvertFrom-Json
 if (-not $vaultStatus.initialized) {
     kubectl exec -n vault vault-0 -- vault operator init -key-shares=1 -key-threshold=1 -format=json | Out-File -FilePath $keyFile -Encoding utf8
 } elseif (-not (Test-Path $keyFile) -and (-not [string]::IsNullOrWhiteSpace($env:VAULT_BACKUP_JSON))) {
-    $env:VAULT_BACKUP_JSON \vert{} Out-File -FilePath$keyFile -Encoding utf8
+    $env:VAULT_BACKUP_JSON | Out-File -FilePath $keyFile -Encoding utf8
 }
 
-$vaultKeys      = Get-Content$keyFile | ConvertFrom-Json
-$unsealKey      =$vaultKeys.unseal_keys_b64[0]
-$vaultRootToken =$vaultKeys.root_token
+$vaultKeys      = Get-Content $keyFile | ConvertFrom-Json
+$unsealKey      = $vaultKeys.unseal_keys_b64[0]
+$vaultRootToken = $vaultKeys.root_token
 
 $vaultStatusJson = cmd /c "kubectl exec -n vault vault-0 -- vault status -format=json 2>nul"
 $vaultStatus     = ($vaultStatusJson -join "`n") | ConvertFrom-Json
@@ -573,13 +575,15 @@ $secretsMap = @{
     "secret/jenkins/telegram"       = @{ bot_token = "$env:TELEGRAM_BOT_TOKEN"; chat_id = "$env:TELEGRAM_CHAT_ID" }
     "secret/jenkins/github-webhook" = @{ repo_url = "https://github.com/ku12nia/npm"; webhook_proxy_url = "$env:WEBHOOK_PROXY_URL" }
 }
-foreach ($path in $secretsMap.Keys) {$pairs = $secretsMap[$path]
+foreach ($path in $secretsMap.Keys) {
+    $pairs = $secretsMap[$path]
     $kvArgs = @("kv", "put", $path)
-    $hasValues =$false
-    foreach ($k in$pairs.Keys) {
-        $val =$pairs[$k]
-        if (-not [string]::IsNullOrEmpty($val)) {$kvArgs += "$k=$val"
-            $hasValues =$true
+    $hasValues = $false
+    foreach ($k in $pairs.Keys) {
+        $val = $pairs[$k]
+        if (-not [string]::IsNullOrEmpty($val)) {
+            $kvArgs += "$k=$val"
+            $hasValues = $true
         }
     }
     if ($hasValues) {
@@ -597,12 +601,12 @@ Write-Phase "PHASE 7: AUTOMATED SONARQUBE CONFIGURATION"
 $sonarUrl = "http://localhost:9002"
 $username = "admin"
 
-$isUp =$false
+$isUp = $false
 for ($retryCount = 1; $retryCount -le 30; $retryCount++) {
     try {
         $response = Invoke-RestMethod -Uri "$sonarUrl/api/system/status" -Method Get -TimeoutSec 5
         if ($response.status -eq "UP") {
-            $isUp =$true
+            $isUp = $true
             break
         }
     } catch {
@@ -611,7 +615,7 @@ for ($retryCount = 1; $retryCount -le 30; $retryCount++) {
 }
 if (-not $isUp) { Write-Log "[ERROR] SonarQube failed to respond in time." -ForegroundColor Red; exit 1 }
 
-$authString     = "{0}:{1}" -f $username,$SonarPass
+$authString     = "{0}:{1}" -f $username, $SonarPass
 $base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($authString))
 $headers        = @{ Authorization = "Basic $base64AuthInfo" }
 try {
@@ -621,7 +625,7 @@ try {
     $defaultBase64     = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($defaultAuthString))
     $defaultHeaders    = @{ Authorization = "Basic $defaultBase64" }
     $body              = @{ login = "admin"; previousPassword = "admin"; password = $SonarPass }
-    Invoke-RestMethod -Uri "$sonarUrl/api/users/change_password" -Method Post -Headers $defaultHeaders -Body$body -ContentType "application/x-www-form-urlencoded" -ErrorAction Stop | Out-Null
+    Invoke-RestMethod -Uri "$sonarUrl/api/users/change_password" -Method Post -Headers $defaultHeaders -Body $body -ContentType "application/x-www-form-urlencoded" -ErrorAction Stop | Out-Null
 }
 
 $projectKey  = "node-app-backend"
@@ -633,12 +637,13 @@ try {
 
 $tokenName = "jenkins-token-fixed"
 try {
-    try { Invoke-RestMethod -Uri "$sonarUrl/api/user_tokens/revoke?name=$tokenName" -Method Post -Headers $headers -ErrorAction SilentlyContinue \vert{} Out-Null } catch {}$tokenResponse = Invoke-RestMethod -Uri "$sonarUrl/api/user_tokens/generate?name=$tokenName" -Method Post -Headers $headers -ErrorAction Stop
-    $sonarToken    =$tokenResponse.token
+    try { Invoke-RestMethod -Uri "$sonarUrl/api/user_tokens/revoke?name=$tokenName" -Method Post -Headers $headers -ErrorAction SilentlyContinue | Out-Null } catch {}
+    $tokenResponse = Invoke-RestMethod -Uri "$sonarUrl/api/user_tokens/generate?name=$tokenName" -Method Post -Headers $headers -ErrorAction Stop
+    $sonarToken    = $tokenResponse.token
 
-    $envContent = Get-Content$envFilePath -Raw
+    $envContent = Get-Content $envFilePath -Raw
     if ($envContent -match "SONAR_TOKEN=") { $envContent = $envContent -replace "SONAR_TOKEN=.*", "SONAR_TOKEN=$sonarToken" }
-    else { $envContent =$envContent.TrimEnd() + "`nSONAR_TOKEN=$sonarToken" }
+    else { $envContent = $envContent.TrimEnd() + "`nSONAR_TOKEN=$sonarToken" }
     Set-Content -Path $envFilePath -Value $envContent -Encoding utf8
 
     kubectl exec -n vault vault-0 -- vault kv put secret/sonarqube url="http://sonarqube:9000" password="$SonarPass" token="$sonarToken" | Out-Null
@@ -998,13 +1003,14 @@ Write-Phase "PHASE 9: WINDOWS HOSTS CONFIGURATION & ACCESS SUMMARY"
 $HostsFile    = "C:\Windows\System32\drivers\etc\hosts"
 $LocalDomains = @($HostArgoCD)
 if (-not $SkipMonitoring) {
-    $LocalDomains += @($HostThanos, $HostGrafana,$HostMinio)
+    $LocalDomains += @($HostThanos, $HostGrafana, $HostMinio)
 }
 
-$HostsContent   = Get-Content$HostsFile -Raw
-$MissingDomains =$LocalDomains | Where-Object { $HostsContent -notmatch [regex]::Escape($_) }
+$HostsContent   = Get-Content $HostsFile -Raw
+$MissingDomains = $LocalDomains | Where-Object { $HostsContent -notmatch [regex]::Escape($_) }
 
-if ($MissingDomains.Count -gt 0) {$NewEntry = "127.0.0.1 $($MissingDomains -join ' ')"
+if ($MissingDomains.Count -gt 0) {
+    $NewEntry = "127.0.0.1 $($MissingDomains -join ' ')"
     try {
         Add-Content -Path $HostsFile -Value "`n$NewEntry" -ErrorAction Stop
         ipconfig /flushdns | Out-Null
@@ -1021,11 +1027,16 @@ Write-Host " [OK] DONE! ALL DEVOPS & MONITORING COMPONENTS INSTALLED!" -Foregrou
 Write-Host "==================================================================" -ForegroundColor Green
 Write-Log " - Jenkins         : http://localhost:8080"
 Write-Log "   Credentials     : $jenkinsInitPass" -ForegroundColor Green
-Write-Log " - Argo CD         : http://$HostArgoCD (User: admin, Pass:$ArgoPass | NS: argocd)" -ForegroundColor Green
+Write-Log " - Argo CD         : http://$HostArgoCD (User: admin, Pass: $ArgoPass | NS: argocd)" -ForegroundColor Green
 Write-Log " - Nexus 3         : http://localhost:8082 (User: admin, Pass: $NexusPass)" -ForegroundColor Green
 Write-Log " - SonarQube       : http://localhost:9002 (User: admin, Pass: $SonarPass)" -ForegroundColor Green
 Write-Log " - PostgreSQL      : localhost:5432 (User: postgres, Pass: $PgPass)"
-Write-Log " - PGAdmin         : http://localhost:8081 (User: $PgAdminEmail, Pass: $PgAdminPass \vert{} NS:$MonNs)"
+Write-Log " - PGAdmin         : http://localhost:8081 (User: $PgAdminEmail, Pass: $PgAdminPass | NS: $MonNs)"
 Write-Log " - HashiCorp Vault : http://localhost:8200 (Token: $vaultRootToken | NS: vault)" -ForegroundColor Green
 if (-not $SkipMonitoring) {
-    Write-Log " - Thanos Query UI :
+    Write-Log " - Thanos Query UI : http://$HostThanos" -ForegroundColor Cyan
+    Write-Log " - Grafana UI      : http://$HostGrafana (User: admin | Pass: $GrafanaPass)" -ForegroundColor Cyan
+    Write-Log " - MinIO (Thanos)  : http://$HostMinio (User: $MonMinioUser | Pass: $MonMinioPass)" -ForegroundColor Cyan
+    Write-Log " - Grafana Prom DS : http://$MonReleaseThanos-query.$MonNs.svc.cluster.local:9090" -ForegroundColor DarkCyan
+}
+Write-Host "==================================================================" -ForegroundColor Green
