@@ -286,14 +286,20 @@ if (-not $KeepMonitoring -and (Test-Path $GeneratedMonDir)) {
 Write-Phase "PHASE 6: STOPPING DOCKER COMPOSE SERVICES (VOLUMES PRESERVED)"
 if (Get-Command docker -ErrorAction SilentlyContinue) {
     $composeFile = Join-Path $ProjectRoot "config\docker-compose.yml"
+    $composeProj = if ($env:COMPOSE_PROJECT_NAME) { $env:COMPOSE_PROJECT_NAME } else { "npm-cicd-local" }
+
     if (Test-Path $composeFile) {
-        Write-Log "Stopping Docker Compose stack from $ProjectRoot..." -ForegroundColor Cyan
-        $defaultProjName = Split-Path $ProjectRoot -Leaf
-        foreach ($projName in @($defaultProjName, "npm-cicd", "config") | Select-Object -Unique) {
-            docker compose -f $composeFile --project-directory $ProjectRoot -p $projName down --remove-orphans 2>$null | Out-Null
-        }
-        Write-Log "[OK] Docker Compose containers stopped (volumes preserved)." -ForegroundColor Green
+        Write-Log "Stopping Docker Compose stack '$composeProj'..." -ForegroundColor Cyan
+        docker compose -f $composeFile --env-file $EnvFile --project-directory $ProjectRoot -p $composeProj down --remove-orphans 2>$null | Out-Null
     }
+
+    # Bersihkan sisa container Compose (termasuk container orphan seperti focused_nash) jika masih tertinggal
+    $leftoverIds = docker ps -aq --filter "label=com.docker.compose.project=$composeProj" 2>$null
+    if ($leftoverIds) {
+        docker rm -f $leftoverIds 2>$null | Out-Null
+    }
+
+    Write-Log "[OK] Docker Compose stack '$composeProj' stopped & removed (volumes preserved)." -ForegroundColor Green
     docker logout 2>$null | Out-Null
 }
 
