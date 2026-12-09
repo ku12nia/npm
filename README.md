@@ -238,7 +238,7 @@ sed -i -e 's/\r$//' install.sh
 | **MinIO Console**   | `http://minio.local`      | —                       | User: `MINIO_ROOT_USER` / Pass: `MINIO_ROOT_PASSWORD`
 | **PostgreSQL**      | —                         | `localhost:5432`        | User: `postgres` / Pass: `POSTGRES_PASSWORD`
 
-> **💡 Tip (Connecting Kubernetes pgAdmin to Docker PostgreSQL):** Because pgAdmin runs inside Kubernetes while PostgreSQL runs on Docker Desktop, use `host.docker.internal` (or your host machine's local IPv4 address from `ipconfig`) instead of `localhost` when adding the server in pgAdmin.
+> **💡 Tip (Connecting Kubernetes pgAdmin to Docker PostgreSQL):** Because pgAdmin runs inside **Kubernetes** while PostgreSQL runs on **Docker Desktop**, standard `localhost` or `127.0.0.1` inside pgAdmin will result in a `Connection Refused` error. Use `host.docker.internal` (or your host machine's local IPv4 address from `ipconfig`) as the Host name/address when adding the server in pgAdmin.
 
 ---
 
@@ -287,108 +287,21 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\scripts\powershell\uninstall.ps1                   # Full cleanup of all K8s & Compose resources
 ```
 
----
+#### Cleanup Phases (`uninstall.ps1`):
+- **Phase 0:** Loads `.env` to resolve context, namespace, Compose project, and Helm release names.
+- **Phase 1:** Strips ArgoCD finalizers and deletes `argocd`, sample app namespaces (`dev-apps`, `staging-apps`, `prod-apps`), and ArgoCD CRDs.
+- **Phase 2:** Uninstalls HashiCorp Vault (including webhooks & cluster roles), legacy pgAdmin, and Artemis.
+- **Phase 3:** Uninstalls `thanos`, `kube-prom`, `minio`, `pgadmin`, PVCs, `monitoring` namespace, and `monitoring.coreos.com` CRDs (unless `-KeepMonitoring` is passed).
+- **Phase 4:** Uninstalls `ingress-nginx` (unless `-KeepIngress` is passed).
+- **Phase 5:** Deletes local temporary files (`vault-keys.json`, `argo-patch.json`) and generated manifests (`k8s/monitoring/`, `k8s/compose-ingress/`, `k8s/pgadmin-ingress.yaml`, `k8s/vault-ingress.yaml`).
+- **Phase 6:** Stops and removes Docker Compose containers (`config/docker-compose.yml`) while preserving persistent data volumes.
 
 ---
 
-## 💡 Important Note: Remote Connection from Kubernetes pgAdmin to Docker PostgreSQL
-Because pgAdmin is deployed inside **Kubernetes (Helm)** and PostgreSQL runs on **Docker Desktop**, standard `localhost` or `127.0.0.1` configuration inside pgAdmin will result in a `Connection Refused` error. 
+## 🔧 Troubleshooting & Operations Guide
 
-* **The Fix:** When registering the PostgreSQL server inside the pgAdmin UI, use your active Host machine's local IPv4 address (e.g., `192.168.0.136` obtained via `ipconfig`) instead of `localhost`. Ensure Docker Desktop is running and port `5432` is correctly mapped.
-
----
-
-## 🔐 Automated Vault Secrets Structure
-
-The automated setup populates Vault KV Engine (`secret/`) with the following schema:
-
-```text
-secret/
- ┣ 📂 database/postgres  -> { username, password }
- ┣ 📂 pgadmin           -> { admin_email, admin_password }
- ┣ 📂 minio             -> { root_user, root_password }
- ┣ 📂 artemis           -> { admin_user, admin_password }
- ┣ 📂 nexus             -> { admin_user, admin_password }
- ┣ 📂 argocd            -> { admin_user, admin_password }
- ┣ 📂 grafana           -> { admin_user, admin_password }
- ┣ 📂 sonarqube         -> { admin_user, admin_password }
- ┣ 📂 jenkins/
- ┃ ┣ 📜 admin           -> { admin_user, admin_password }
- ┃ ┣ 📜 github          -> { username, token }
- ┃ ┗ 📜 dockerhub       -> { username, password }
-```
-
----
-
-## 🛠 Troubleshooting & Operations Guide
-
-### 1. Automated Vault Re-initialization & Unseal
-If Vault pods restart, the installation scripts automatically read `vault-keys.json` to execute the unseal operation.
-* **Force Reset Vault:** To wipe and re-create Vault cleanly:
-  ```bash
-  helm uninstall vault -n vault --no-hooks --ignore-not-found
-  kubectl delete namespace vault --force --grace-period=0
-  rm vault-keys.json
-  ```
-
-### 2. Offline Mitigation & Local Artifactory (Nexus)
-To prevent network timeouts (e.g., connection refused or HTTP 000 errors) during Jenkins image builds:
-* The installation scripts leverage the Nexus REST API to automatically create a `raw-binaries` repository near the end of environment initialization. 
-* Local binary files (e.g., `kubectl`, `docker.tgz`, `sonar-scanner-cli-5.0.1.3006-linux.zip`) stored in the `bin/` folder are uploaded automatically to speed up Jenkins agent provisioning.
-
-### 3. CI/CD Strategy: Image Promotion & Multi-Environment
-To maintain production stability, the pipeline follows the **Build Once, Deploy Anywhere** pattern:
-* **Dev Environment (`dev`):** Jenkins checks out source code, runs unit tests, analyzes code via SonarQube, builds the Docker image (e.g. `01-dev`), pushes to Docker Hub, and updates `values-dev.yaml`.
-* **Staging / Production (`staging` / `prod`):** **No rebuilds allowed.** Pipeline accepts `IMAGE_TAG_TO_PROMOTE` (e.g. `01-dev`), pulls the stable image, re-tags it (e.g. `01-staging` or `01-prod`), and updates `values-staging.yaml` / `values-prod.yaml`.
-* **Production Gate:** Pipeline enforces a manual **Approval Gate** before deploying to Production.
-* **NodePort Allocation:** To prevent port collision, ports are segmented in values files:
-  - Dev: `nodePort: 30001`
-  - Staging: `nodePort: 30002`
-  - Production: `nodePort: 30000`
-
-### 4. Resolving ArgoCD OutOfSync & Kubernetes Deployment Errors
-
-#### A. Error: `spec.selector: field is immutable`
-* **Fix (Pipeline-level):** Pass `--replace` or `--sync-option Replace=true` during ArgoCD CLI sync execution:
-  ```bash
-  argocd app sync node-app-dev --replace
-  ```
-
-#### B. Error: `namespaces "dev-apps" not found`
-* **Fix:** Enforce automated namespace creation during ArgoCD application registration:
-  ```bash
-  argocd app create node-app-dev \
-    --sync-option CreateNamespace=true \
-    --upsert
-  ```
-
-### 5. Resolving Jenkins Test & Build Counter Issues
-If build numbers get out of sync or you need to reset back to `#01-dev`:
-1. Open **Jenkins -> Manage Jenkins -> Script Console**.
-2. Run script to clear build history and reset counter:
-   ```groovy
-   def job = Jenkins.instance.getItem("npm-cicd")
-   job.builds.each { it.delete() }
-   job.nextBuildNumber = 1
-   job.saveNextBuildNumber()
-   println "Build history cleared. Next build will start at #1"
-   ```
-
-### 6. Docker & System Maintenance
-```bash
-# Clean unused containers, networks, and images
-docker system prune -a --volumes
-
-# Reset WSL2 Networking (For Windows Docker Desktop users experiencing SSL Timeout)
-wsl --shutdown
-```
-
----
-
-## 🔧 Troubleshooting & Resource Optimization
-
-### Optimizing VmmemWSL Memory & Disk Usage
-Running JVM workloads (Jenkins, SonarQube, Nexus) alongside Kubernetes, Prometheus, and Thanos locally can cause WSL2 memory pressure. Create or edit `C:\Users\<USER>\.wslconfig` to cap resource consumption:
+### 1. Optimizing VmmemWSL Memory & Disk Usage
+Running JVM workloads (Jenkins, SonarQube, Nexus) alongside Kubernetes, Prometheus, and Thanos locally can cause WSL2 memory pressure, disk thrashing (99%), or Kubernetes API (`127.0.0.1:6443`) TLS handshake timeouts. Create or edit `C:\Users\<USER>\.wslconfig` to cap resource consumption:
 
 ```toml
 [wsl2]
@@ -399,34 +312,71 @@ pageReporting=true
 autoMemoryReclaim=gradual
 ```
 
-### Clearing Windows Git Credential Conflicts
-If Git pushes authenticate with a cached account in Windows Credential Manager:
+### 2. Automated Vault Re-initialization & Unseal
+If Vault pods restart, `install.ps1` automatically reads `vault-keys.json` (or the backup JSON in `.env`) to execute the unseal operation.
+- **Force Reset Vault:** Run `.\scripts\powershell\install.ps1 -CleanVault` to cleanly wipe and re-initialize Vault without manual namespace patching.
+
+### 3. Offline Mitigation & Local Artifactory (Nexus)
+To prevent network timeouts during Jenkins image builds, `install.ps1` uses the Nexus REST API to provision the `raw-binaries` repository and automatically uploads cached Linux binaries from `bin/` (`kubectl`, `docker-24.0.9.tgz`, `buildx`, `argocd`, `sonar-scanner-cli`, `terraform`).
+
+### 4. CI/CD Strategy: Image Promotion & Multi-Environment
+To maintain production stability, the Jenkins pipeline follows the **Build Once, Deploy Anywhere** pattern:
+- **Dev Environment (`dev` — `nodePort: 30001`):** Checks out source code, runs unit tests, executes SonarQube SAST scan, builds the Docker image (e.g., `01-dev`), pushes to Docker Hub, and updates `values-dev.yaml`.
+- **Staging & Production (`staging` — `nodePort: 30002` / `prod` — `nodePort: 30000`):** **No rebuilds allowed.** Accepts `IMAGE_TAG_TO_PROMOTE` (e.g., `01-dev`), re-tags the verified image (`01-staging` / `01-prod`), and updates the respective Helm values file, gated by a manual **Approval Gate** for Production.
+
+### 5. Resolving ArgoCD Sync & Namespace Errors
+- **`spec.selector: field is immutable`:** Pass `--replace` or `--sync-option Replace=true` during ArgoCD CLI sync:
+  ```bash
+  argocd app sync node-app-dev --replace
+  ```
+- **`namespaces "dev-apps" not found`:** Enforce automated namespace creation during ArgoCD app registration:
+  ```bash
+  argocd app create node-app-dev --sync-option CreateNamespace=true --upsert
+  ```
+
+### 6. Resetting Jenkins Build Counter
+To clear build history and reset build numbering back to `#1` (`01-dev`), open **Jenkins -> Manage Jenkins -> Script Console** and run:
+```groovy
+def job = Jenkins.instance.getItem("npm-cicd")
+job.builds.each { it.delete() }
+job.nextBuildNumber = 1
+job.saveNextBuildNumber()
+println "Build history cleared. Next build will start at #1"
+```
+
+### 7. Docker & WSL2 System Maintenance
 ```powershell
-cmdkey /delete:LegacyGeneric:target=git:https://github.com
-echo "ghp_YOUR_NEW_TOKEN" | gh auth login --with-token
+# Reset WSL2 networking if Docker Desktop encounters SSL/API timeouts
+wsl --shutdown
+
+# Clean unused dangling images/containers (omit --volumes to keep persistent data)
+docker system prune -a
 ```
 
 ---
 
-## 🛠 Git Version Control Guide
+## 🛠️ Git Version Control Guide
 
-Set up local Git credentials before making commits:
-
+### Initial Git Setup & Standard Workflow
 ```bash
 git config --global user.name "Dedi Mohammad Kurnia"
 git config --global user.email "dedimk.devops@gmail.com"
-```
 
-Standard Commit & Push Workflow:
-```bash
 git status
 git add .
 git commit -m "feat(ci): refactor pipeline for multi-environment image promotion"
 git push origin dev
 ```
 
-🚨 **Handling Accidental Credentials Exposure:**
-If GitHub Push Protection blocks your commit:
+### Clearing Windows Git Credential Conflicts
+If Git pushes authenticate with a stale or cached account in Windows Credential Manager:
+```powershell
+cmdkey /delete:LegacyGeneric:target=git:https://github.com
+echo "ghp_YOUR_NEW_TOKEN" | gh auth login --with-token
+```
+
+### Handling Accidental Credentials Exposure
+If GitHub Push Protection blocks a commit containing sensitive values:
 ```bash
 git reset --soft origin/main
 git add .
@@ -434,21 +384,8 @@ git commit -m "fix(security): sanitize exposed secrets"
 git push
 ```
 
-🔑 **Troubleshooting Windows Git Credential Conflicts:**
-If you encounter an issue where a commit or push incorrectly uses a teammate's account credentials due to stale cache in the Windows Credential Manager, clear and reset your credentials by following these steps:
-
-1. **Clear old generic credentials from Windows Credential Manager:**
-   ```powershell
-   cmdkey /delete:LegacyGeneric:target=git:https://github.com
-   ```
-
-2. **Re-authenticate via GitHub CLI (`gh`):**
-   ```bash
-   echo "ghp_TOKEN_BARU_ANDA" | gh auth login --with-token
-   ```
-
-🌿 **Resolving "Detached HEAD" Push Issues:**
-If you accidentally made commits while in a detached HEAD state and `git push origin dev` throws a `fatal: You are not currently on a branch` error, save your changes by creating a temporary branch and pushing it to remote `dev`:
+### Resolving "Detached HEAD" Push Issues
+If commits were made in a detached HEAD state (`fatal: You are not currently on a branch`):
 ```powershell
 git checkout -b temp-dev
 git push origin temp-dev:dev
