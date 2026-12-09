@@ -100,7 +100,13 @@ if (Test-Path $envFilePath) {
     exit 1
 }
 
-# Validasi variabel wajib dari .env (tanpa hardcode kredensial)
+
+$HostJenkins    = if ($env:HOST_JENKINS) { $env:HOST_JENKINS } else { "jenkins.local" }
+$HostNexus      = if ($env:HOST_NEXUS) { $env:HOST_NEXUS } else { "nexus.local" }
+$HostSonarQube  = if ($env:HOST_SONARQUBE) { $env:HOST_SONARQUBE } else { "sonarqube.local" }
+$HostPgAdmin    = if ($env:HOST_PGADMIN) { $env:HOST_PGADMIN } else { "pgadmin.local" }
+$HostVault      = if ($env:HOST_VAULT) { $env:HOST_VAULT } else { "vault.local" }
+
 $KubeContext    = Get-RequiredEnv "KUBE_CONTEXT"
 $MonNs          = Get-RequiredEnv "NAMESPACE"
 $HostArgoCD     = Get-RequiredEnv "HOST_ARGOCD"
@@ -321,6 +327,139 @@ $ProgressPreference = 'Continue'
 
 
 # ==============================================================================
+# INGRESS BRIDGE UNTUK DOCKER COMPOSE SERVICES (Jenkins, Nexus, SonarQube)
+# ==============================================================================
+Write-Log "Configuring Ingress routing for Docker Compose services (Jenkins, Nexus, SonarQube)..." -ForegroundColor Cyan
+
+$DockerHostIp = (Resolve-DnsName -Name "host.docker.internal" -Type A -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
+if ([string]::IsNullOrWhiteSpace($DockerHostIp)) {
+    $DockerHostIp = "192.168.65.254"
+}
+
+$ComposeIngressDir = Join-Path $ProjectRoot "k8s\compose-ingress"
+if (-not (Test-Path $ComposeIngressDir)) {
+    New-Item -ItemType Directory -Path $ComposeIngressDir -Force | Out-Null
+}
+
+$ComposeBridgePath = Join-Path $ComposeIngressDir "docker-compose-ingress.yaml"
+$ComposeBridgeContent = @"
+apiVersion: v1
+kind: Service
+metadata:
+  name: ext-jenkins
+  namespace: ingress-nginx
+spec:
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: ext-jenkins
+  namespace: ingress-nginx
+subsets:
+  - addresses:
+      - ip: $DockerHostIp
+    ports:
+      - name: http
+        port: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ext-nexus
+  namespace: ingress-nginx
+spec:
+  ports:
+    - name: http
+      port: 8082
+      targetPort: 8082
+---
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: ext-nexus
+  namespace: ingress-nginx
+subsets:
+  - addresses:
+      - ip: $DockerHostIp
+    ports:
+      - name: http
+        port: 8082
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ext-sonarqube
+  namespace: ingress-nginx
+spec:
+  ports:
+    - name: http
+      port: 9002
+      targetPort: 9002
+---
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: ext-sonarqube
+  namespace: ingress-nginx
+subsets:
+  - addresses:
+      - ip: $DockerHostIp
+    ports:
+      - name: http
+        port: 9002
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: docker-compose-ingress
+  namespace: ingress-nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: $HostJenkins
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ext-jenkins
+                port:
+                  number: 8080
+    - host: $HostNexus
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ext-nexus
+                port:
+                  number: 8082
+    - host: $HostSonarQube
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ext-sonarqube
+                port:
+                  number: 9002
+"@
+Set-Content -Path $ComposeBridgePath -Value $ComposeBridgeContent -Encoding UTF8
+kubectl apply -f $ComposeBridgePath | Out-Null
+Write-Log "[OK] Docker Compose Ingress applied ($HostJenkins, $HostNexus, $HostSonarQube -> $DockerHostIp)." -ForegroundColor Green
+
+# ==============================================================================
 # PHASE 3: KUBERNETES CLUSTER VALIDATION & INGRESS-NGINX
 # ==============================================================================
 Write-Phase "PHASE 3: KUBERNETES CLUSTER VALIDATION & INGRESS-NGINX"
@@ -473,18 +612,43 @@ Write-Log "[OK] ArgoCD configured at http://$HostArgoCD (password from .env, nam
 # ==============================================================================
 Write-Phase "PHASE 5: PGADMIN SETUP IN NAMESPACE '$MonNs'"
 
-kubectl create namespace $MonNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
-$null = cmd /c "helm uninstall pgadmin -n default --ignore-not-found=true 2>nul"
+# kubectl create namespace $MonNs --dry-run=client -o yaml | kubectl apply -f - | Out-Null
+# $null = cmd /c "helm uninstall pgadmin -n default --ignore-not-found=true 2>nul"
 
-helm repo add runix https://helm.runix.net --force-update | Out-Null
-helm repo update | Out-Null
-helm upgrade --install pgadmin runix/pgadmin4 -n $MonNs `
-    --set env.email="$PgAdminEmail" `
-    --set env.password="$PgAdminPass" `
-    --set service.type=LoadBalancer `
-    --set service.port=8081 `
-    --wait --timeout 180s | Out-Null
-Write-Log "[OK] PGAdmin deployed in namespace '$MonNs' (http://localhost:8081)." -ForegroundColor Green
+# helm repo add runix https://helm.runix.net --force-update | Out-Null
+# helm repo update | Out-Null
+# helm upgrade --install pgadmin runix/pgadmin4 -n $MonNs `
+#     --set env.email="$PgAdminEmail" `
+#     --set env.password="$PgAdminPass" `
+#     --set service.type=LoadBalancer `
+#     --set service.port=8081 `
+#     --wait --timeout 180s | Out-Null
+# Write-Log "[OK] PGAdmin deployed in namespace '$MonNs' (http://localhost:8081)." -ForegroundColor Green
+
+$PgAdminIngressPath = Join-Path $ProjectRoot "k8s\pgadmin-ingress.yaml"
+$PgAdminIngressContent = @"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pgadmin-ingress
+  namespace: $MonNs
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: $HostPgAdmin
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: pgadmin-pgadmin4
+                port:
+                  number: 8081
+"@
+Set-Content -Path $PgAdminIngressPath -Value $PgAdminIngressContent -Encoding UTF8
+kubectl apply -f $PgAdminIngressPath | Out-Null
+Write-Log "[OK] PGAdmin Ingress configured at http://$HostPgAdmin." -ForegroundColor Green
 
 
 # ==============================================================================
@@ -591,6 +755,32 @@ foreach ($path in $secretsMap.Keys) {
     }
 }
 Write-Log "[OK] Vault ready and credentials synced from .env." -ForegroundColor Green
+$VaultIngressPath = Join-Path $ProjectRoot "k8s\vault-ingress.yaml"
+$VaultIngressContent = @"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: vault-ingress
+  namespace: vault
+  annotations:
+    nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: $HostVault
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: vault
+                port:
+                  number: 8200
+"@
+Set-Content -Path $VaultIngressPath -Value $VaultIngressContent -Encoding UTF8
+kubectl apply -f $VaultIngressPath | Out-Null
+Write-Log "[OK] Vault UI Ingress configured at http://$HostVault." -ForegroundColor Green
 
 
 # ==============================================================================
@@ -1001,7 +1191,7 @@ spec:
 Write-Phase "PHASE 9: WINDOWS HOSTS CONFIGURATION & ACCESS SUMMARY"
 
 $HostsFile    = "C:\Windows\System32\drivers\etc\hosts"
-$LocalDomains = @($HostArgoCD)
+$LocalDomains = @(HostArgoCD, $HostJenkins, $HostNexus, $HostSonarQube, $HostPgAdmin, $HostVault)
 if (-not $SkipMonitoring) {
     $LocalDomains += @($HostThanos, $HostGrafana, $HostMinio)
 }
@@ -1025,14 +1215,21 @@ if ($MissingDomains.Count -gt 0) {
 Write-Host "`n==================================================================" -ForegroundColor Green
 Write-Host " [OK] DONE! ALL DEVOPS & MONITORING COMPONENTS INSTALLED!" -ForegroundColor Green
 Write-Host "==================================================================" -ForegroundColor Green
-Write-Log " - Jenkins         : http://localhost:8080"
+Write-Log " - Argo CD         : http://$HostArgoCD (User: admin, Pass: $ArgoPass | NS: argocd)" -ForegroundColor Green
+# Write-Log " - Jenkins         : http://localhost:8080"
+# Write-Log "   Credentials     : $jenkinsInitPass" -ForegroundColor Green
+# Write-Log " - Nexus 3         : http://localhost:8082 (User: admin, Pass: $NexusPass)" -ForegroundColor Green
+# Write-Log " - SonarQube       : http://localhost:9002 (User: admin, Pass: $SonarPass)" -ForegroundColor Green
+# Write-Log " - PGAdmin         : http://localhost:8081 (User: $PgAdminEmail, Pass: $PgAdminPass | NS: $MonNs)"
+# Write-Log " - HashiCorp Vault : http://localhost:8200 (Token: $vaultRootToken | NS: vault)" -ForegroundColor Green
+Write-Log " - Jenkins         : http://$HostJenkins (atau http://localhost:8080)"
 Write-Log "   Credentials     : $jenkinsInitPass" -ForegroundColor Green
 Write-Log " - Argo CD         : http://$HostArgoCD (User: admin, Pass: $ArgoPass | NS: argocd)" -ForegroundColor Green
-Write-Log " - Nexus 3         : http://localhost:8082 (User: admin, Pass: $NexusPass)" -ForegroundColor Green
-Write-Log " - SonarQube       : http://localhost:9002 (User: admin, Pass: $SonarPass)" -ForegroundColor Green
+Write-Log " - Nexus 3         : http://$HostNexus (User: admin, Pass: $NexusPass)" -ForegroundColor Green
+Write-Log " - SonarQube       : http://$HostSonarQube (User: admin, Pass: $SonarPass)" -ForegroundColor Green
+Write-Log " - PGAdmin         : http://$HostPgAdmin (User: $PgAdminEmail, Pass: $PgAdminPass | NS: $MonNs)"
+Write-Log " - HashiCorp Vault : http://$HostVault (Token: $vaultRootToken | NS: vault)" -ForegroundColor Green
 Write-Log " - PostgreSQL      : localhost:5432 (User: postgres, Pass: $PgPass)"
-Write-Log " - PGAdmin         : http://localhost:8081 (User: $PgAdminEmail, Pass: $PgAdminPass | NS: $MonNs)"
-Write-Log " - HashiCorp Vault : http://localhost:8200 (Token: $vaultRootToken | NS: vault)" -ForegroundColor Green
 if (-not $SkipMonitoring) {
     Write-Log " - Thanos Query UI : http://$HostThanos" -ForegroundColor Cyan
     Write-Log " - Grafana UI      : http://$HostGrafana (User: admin | Pass: $GrafanaPass)" -ForegroundColor Cyan

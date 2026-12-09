@@ -3,11 +3,15 @@
 #
 # Usage:
 #   .\scripts\powershell\uninstall.ps1                  -> Full cleanup (K8s + Docker Compose)
+#   .\scripts\powershell\uninstall.ps1 -ScaleDown       -> Matikan semua pod & Compose (data/PVC aman)
+#   .\scripts\powershell\uninstall.ps1 -ScaleUp         -> Nyalakan kembali semua pod & Compose
 #   .\scripts\powershell\uninstall.ps1 -OnlyArgoSamples -> Hapus resource sample ArgoCD saja
 #   .\scripts\powershell\uninstall.ps1 -KeepMonitoring  -> Hapus semua kecuali Monitoring & pgAdmin
 #   .\scripts\powershell\uninstall.ps1 -KeepIngress     -> Hapus semua kecuali Ingress-Nginx
 # ==============================================================================
 param (
+    [switch]$ScaleDown,
+    [switch]$ScaleUp,
     [switch]$OnlyArgoSamples,
     [switch]$KeepIngress,
     [switch]$KeepMonitoring
@@ -40,7 +44,6 @@ function Invoke-HelmUninstallFast {
     if (-not (Get-Command helm -ErrorAction SilentlyContinue)) { return }
     if ([string]::IsNullOrWhiteSpace($ReleaseName)) { return }
 
-    # Hapus secret metadata rilis Helm langsung bila Helm CLI lambat, lalu jalankan helm uninstall non-blocking
     kubectl delete secret -n $Namespace -l "owner=helm,name=$ReleaseName" --ignore-not-found=true --force --grace-period=0 2>$null | Out-Null
     helm uninstall $ReleaseName -n $Namespace --ignore-not-found=true --no-hooks --wait=false 2>$null | Out-Null
 }
@@ -53,7 +56,6 @@ function Remove-NamespaceForce {
 
     Write-Log "[DEL] Force-cleaning resources in namespace '$NsName'..." -ForegroundColor Yellow
 
-    # 1. Lepas finalizer pada seluruh PVC di namespace agar tidak menahan terminasi
     $pvcs = kubectl get pvc -n $NsName -o jsonpath='{.items[*].metadata.name}' 2>$null
     if ($pvcs) {
         foreach ($pvc in ($pvcs -split "\s+")) {
@@ -63,14 +65,10 @@ function Remove-NamespaceForce {
         }
     }
 
-    # 2. Hapus paksa seluruh workload, service, ingress, secret, configmap, job, dan PVC
     kubectl delete pods,deploy,sts,ds,rs,svc,ing,cm,secret,job,cronjob,pvc --all -n $NsName --force --grace-period=0 --ignore-not-found=true --wait=false 2>$null | Out-Null
-
-    # 3. Trigger penghapusan namespace tanpa menunggu (non-blocking)
     kubectl delete namespace $NsName --force --grace-period=0 --ignore-not-found=true --wait=false 2>$null | Out-Null
     Start-Sleep -Seconds 2
 
-    # 4. Jika namespace masih nyangkut di status 'Terminating', kosongkan finalizer-nya
     $stillThere = kubectl get namespace $NsName -o name 2>$null
     if ($stillThere) {
         kubectl patch namespace $NsName -p '{"spec":{"finalizers":[]}}' --type=merge 2>$null | Out-Null
@@ -83,7 +81,6 @@ function Remove-ArgoSampleResources {
     param([bool]$RemoveArgoCore = $true)
     if (-not (Get-Command kubectl -ErrorAction SilentlyContinue)) { return }
 
-    # 1. Hapus semua ArgoCD Applications di seluruh namespace (lepas finalizer lebih dulu)
     $appList = kubectl get applications.argoproj.io -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"|"}{.metadata.name}{"`n"}{end}' 2>$null
     if ($appList) {
         foreach ($item in ($appList -split "`n")) {
@@ -101,7 +98,6 @@ function Remove-ArgoSampleResources {
 
     kubectl delete applicationsets.argoproj.io --all -A --force --grace-period=0 --ignore-not-found=true --wait=false 2>$null | Out-Null
 
-    # 2. Hapus AppProjects (pertahankan 'default' jika hanya membersihkan sample)
     $projList = kubectl get appprojects.argoproj.io -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"|"}{.metadata.name}{"`n"}{end}' 2>$null
     if ($projList) {
         foreach ($item in ($projList -split "`n")) {
@@ -118,7 +114,6 @@ function Remove-ArgoSampleResources {
         }
     }
 
-    # 3. Hapus workload berlabel ArgoCD di luar namespace sistem & monitoring
     $protectedNs = @("kube-system", "kube-public", "kube-node-lease", "ingress-nginx", "vault", "monitoring")
     $allNs = kubectl get ns -o jsonpath='{.items[*].metadata.name}' 2>$null
     if ($allNs) {
@@ -130,7 +125,6 @@ function Remove-ArgoSampleResources {
         }
     }
 
-    # 4. Hapus namespace aplikasi sampel umum
     foreach ($sampleNs in @("dev-apps", "staging-apps", "prod-apps", "sample-app", "npm-app", "demo-apps")) {
         Remove-NamespaceForce -NsName $sampleNs
     }
@@ -165,6 +159,9 @@ $MonNs          = if ($env:NAMESPACE) { $env:NAMESPACE } else { "monitoring" }
 $MonReleaseMin  = if ($env:RELEASE_MINIO) { $env:RELEASE_MINIO } else { "minio" }
 $MonReleaseProm = if ($env:RELEASE_PROM) { $env:RELEASE_PROM } else { "kube-prom" }
 $MonReleaseTha  = if ($env:RELEASE_THANOS) { $env:RELEASE_THANOS } else { "thanos" }
+$PromReplicas   = if ($env:PROM_REPLICAS) { $env:PROM_REPLICAS } else { "1" }
+$ComposeFile    = Join-Path $ProjectRoot "config\docker-compose.yml"
+$ComposeProj    = if ($env:COMPOSE_PROJECT_NAME) { $env:COMPOSE_PROJECT_NAME } else { "npm-cicd-local" }
 
 $K8sAvailable = $false
 if (Get-Command kubectl -ErrorAction SilentlyContinue) {
@@ -175,6 +172,76 @@ if (Get-Command kubectl -ErrorAction SilentlyContinue) {
     } else {
         Write-Log "[WARN] Kubernetes API ($KubeContext) tidak merespons dalam 5 detik. Melewati fase K8s agar tidak hang." -ForegroundColor Yellow
     }
+}
+
+# ==============================================================================
+# MODE HIBERNATE: SCALE-DOWN (Matikan Pod & Compose Tanpa Hapus Data/PVC)
+# ==============================================================================
+if ($ScaleDown) {
+    Write-Phase "MODE SCALE-DOWN: HIBERNATE LAB (PVC, BUCKET & VOLUMES PRESERVED)"
+
+    if ($K8sAvailable) {
+        if (-not $KeepMonitoring) {
+            Write-Log "Scale-down Prometheus CR, Monitoring & PGAdmin di '$MonNs' ke 0..." -ForegroundColor Yellow
+            kubectl patch prometheus --all -n $MonNs --type='merge' -p '{"spec":{"replicas":0}}' 2>$null | Out-Null
+            kubectl scale deployment --all --replicas=0 -n $MonNs 2>$null | Out-Null
+            kubectl scale statefulset --all --replicas=0 -n $MonNs 2>$null | Out-Null
+        }
+
+        Write-Log "Scale-down Argo CD & HashiCorp Vault ke 0..." -ForegroundColor Yellow
+        kubectl scale deployment --all --replicas=0 -n argocd 2>$null | Out-Null
+        kubectl scale statefulset --all --replicas=0 -n argocd 2>$null | Out-Null
+        kubectl scale statefulset --all --replicas=0 -n vault 2>$null | Out-Null
+        kubectl scale deployment --all --replicas=0 -n vault 2>$null | Out-Null
+
+        if (-not $KeepIngress) {
+            Write-Log "Scale-down Ingress-Nginx Controller ke 0..." -ForegroundColor Yellow
+            kubectl scale deployment --all --replicas=0 -n ingress-nginx 2>$null | Out-Null
+        }
+    }
+
+    if ((Get-Command docker -ErrorAction SilentlyContinue) -and (Test-Path $ComposeFile)) {
+        Write-Log "Stopping Docker Compose containers '$ComposeProj' (tanpa menghapus container/volume)..." -ForegroundColor Yellow
+        docker compose -f $ComposeFile --env-file $EnvFile --project-directory $ProjectRoot -p $ComposeProj stop 2>$null | Out-Null
+    }
+
+    Write-Log "[OK] Seluruh lab berhasil di-hibernate! Bucket MinIO, Vault PVC, dan Docker volumes tetap aman." -ForegroundColor Green
+    Write-Log "Jalankan '.\scripts\powershell\uninstall.ps1 -ScaleUp' untuk menghidupkan kembali." -ForegroundColor Cyan
+    exit 0
+}
+
+# ==============================================================================
+# MODE WAKE-UP: SCALE-UP (Hidupkan Kembali Seluruh Pod & Docker Compose)
+# ==============================================================================
+if ($ScaleUp) {
+    Write-Phase "MODE SCALE-UP: MENGHIDUPKAN KEMBALI SELURUH LAB"
+
+    if ((Get-Command docker -ErrorAction SilentlyContinue) -and (Test-Path $ComposeFile)) {
+        Write-Log "Starting Docker Compose containers '$ComposeProj'..." -ForegroundColor Cyan
+        docker compose -f $ComposeFile --env-file $EnvFile --project-directory $ProjectRoot -p $ComposeProj start 2>$null | Out-Null
+    }
+
+    if ($K8sAvailable) {
+        Write-Log "Scale-up Ingress-Nginx Controller..." -ForegroundColor Cyan
+        kubectl scale deployment --all --replicas=1 -n ingress-nginx 2>$null | Out-Null
+
+        Write-Log "Scale-up HashiCorp Vault & Argo CD..." -ForegroundColor Cyan
+        kubectl scale deployment --all --replicas=1 -n vault 2>$null | Out-Null
+        kubectl scale statefulset --all --replicas=1 -n vault 2>$null | Out-Null
+        kubectl scale deployment --all --replicas=1 -n argocd 2>$null | Out-Null
+        kubectl scale statefulset --all --replicas=1 -n argocd 2>$null | Out-Null
+
+        Write-Log "Scale-up MinIO terlebih dahulu sebelum Thanos & Prometheus..." -ForegroundColor Cyan
+        kubectl scale deployment $MonReleaseMin --replicas=1 -n $MonNs 2>$null | Out-Null
+        kubectl rollout status deployment/$MonReleaseMin -n $MonNs --timeout=120s 2>$null | Out-Null
+
+        kubectl scale deployment --all --replicas=1 -n $MonNs 2>$null | Out-Null
+        kubectl scale statefulset --all --replicas=1 -n $MonNs 2>$null | Out-Null
+        kubectl patch prometheus --all -n $MonNs --type='merge' -p "{`"spec`":{`"replicas`":$PromReplicas}}" 2>$null | Out-Null
+    }
+
+    Write-Log "[OK] Seluruh komponen lab sedang menyala kembali! (Catatan: jalankan ulang install.ps1 bila Vault perlu auto-unseal)." -ForegroundColor Green
+    exit 0
 }
 
 # ==============================================================================
@@ -208,11 +275,9 @@ if ($K8sAvailable) {
 Write-Phase "PHASE 2: REMOVING VAULT, LEGACY PGADMIN & ARTEMIS"
 if ($K8sAvailable) {
     Invoke-HelmUninstallFast -ReleaseName "vault" -Namespace "vault"
-    # Fallback cleanup jika pgadmin sempat terpasang di namespace 'default'
     Invoke-HelmUninstallFast -ReleaseName "pgadmin" -Namespace "default"
     Invoke-HelmUninstallFast -ReleaseName "artemis" -Namespace "artemis"
 
-    # Hapus cluster-scoped webhooks & RBAC Vault secara eksplisit agar tidak memicu konflik caBundle saat reinstall
     kubectl delete mutatingwebhookconfiguration vault-agent-injector-cfg --ignore-not-found=true --wait=false 2>$null | Out-Null
     kubectl delete validatingwebhookconfiguration vault-agent-injector-cfg --ignore-not-found=true --wait=false 2>$null | Out-Null
     kubectl delete mutatingwebhookconfiguration,validatingwebhookconfiguration -l app.kubernetes.io/name=vault --ignore-not-found=true --wait=false 2>$null | Out-Null
@@ -280,26 +345,33 @@ if (-not $KeepMonitoring -and (Test-Path $GeneratedMonDir)) {
     Write-Log "[DEL] Removed generated manifests: $GeneratedMonDir" -ForegroundColor Yellow
 }
 
+foreach ($extraPath in @(
+    (Join-Path $ProjectRoot "k8s\compose-ingress"),
+    (Join-Path $ProjectRoot "k8s\pgadmin-ingress.yaml"),
+    (Join-Path $ProjectRoot "k8s\vault-ingress.yaml")
+)) {
+    if (Test-Path $extraPath) {
+        Remove-Item -Path $extraPath -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Log "[DEL] Removed: $extraPath" -ForegroundColor Yellow
+    }
+}
+
 # ==============================================================================
 # PHASE 6: STOPPING DOCKER COMPOSE SERVICES (VOLUMES PRESERVED)
 # ==============================================================================
 Write-Phase "PHASE 6: STOPPING DOCKER COMPOSE SERVICES (VOLUMES PRESERVED)"
 if (Get-Command docker -ErrorAction SilentlyContinue) {
-    $composeFile = Join-Path $ProjectRoot "config\docker-compose.yml"
-    $composeProj = if ($env:COMPOSE_PROJECT_NAME) { $env:COMPOSE_PROJECT_NAME } else { "npm-cicd-local" }
-
-    if (Test-Path $composeFile) {
-        Write-Log "Stopping Docker Compose stack '$composeProj'..." -ForegroundColor Cyan
-        docker compose -f $composeFile --env-file $EnvFile --project-directory $ProjectRoot -p $composeProj down --remove-orphans 2>$null | Out-Null
+    if (Test-Path $ComposeFile) {
+        Write-Log "Stopping Docker Compose stack '$ComposeProj'..." -ForegroundColor Cyan
+        docker compose -f $ComposeFile --env-file $EnvFile --project-directory $ProjectRoot -p $ComposeProj down --remove-orphans 2>$null | Out-Null
     }
 
-    # Bersihkan sisa container Compose (termasuk container orphan seperti focused_nash) jika masih tertinggal
-    $leftoverIds = docker ps -aq --filter "label=com.docker.compose.project=$composeProj" 2>$null
+    $leftoverIds = docker ps -aq --filter "label=com.docker.compose.project=$ComposeProj" 2>$null
     if ($leftoverIds) {
         docker rm -f $leftoverIds 2>$null | Out-Null
     }
 
-    Write-Log "[OK] Docker Compose stack '$composeProj' stopped & removed (volumes preserved)." -ForegroundColor Green
+    Write-Log "[OK] Docker Compose stack '$ComposeProj' stopped & removed (volumes preserved)." -ForegroundColor Green
     docker logout 2>$null | Out-Null
 }
 
