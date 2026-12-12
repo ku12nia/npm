@@ -301,6 +301,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ## 🔧 Troubleshooting & Operations Guide
 
 ### 1. Optimizing VmmemWSL Memory & Disk Usage
+
 Running JVM workloads (Jenkins, SonarQube, Nexus) alongside Kubernetes, Prometheus, and Thanos locally can cause WSL2 memory pressure, high disk utilization, or Kubernetes API (`127.0.0.1:6443`) TLS handshake timeouts. Create or update `C:\Users\<USER>\.wslconfig` to cap resource consumption:
 
 ```toml
@@ -317,19 +318,21 @@ autoMemoryReclaim=gradual
 ---
 
 ### 2. Local DNS Resolution & Windows `hosts` Configuration
-If local `.local` domains (e.g., `node-app-dev.local`, `argocd.local`, `grafana.local`) fail to resolve or `ipconfig /flushdns` returns `The requested operation requires elevation`, update the Windows `hosts` file using an elevated shell:
+
+If local `.local` domains (e.g., `node-app-dev.local`, `node-app-staging.local`, `node-app-prod.local`, `argocd.local`, `grafana.local`) fail to resolve or `ipconfig /flushdns` returns `The requested operation requires elevation`, update the Windows `hosts` file using an elevated shell:
 
 1. **Open PowerShell as Administrator:**
    * Press **`Win + X`** and select **Terminal (Admin)** or **Windows PowerShell (Admin)**, then approve the UAC prompt.
-2. **Append the local domain entry and flush the DNS cache:**
+2. **Append the local domain entries and flush the DNS cache:**
    ```powershell
-   Add-Content -Path "C:\Windows\System32\drivers\etc\hosts" -Value "`n127.0.0.1 node-app-dev.local"
+   Add-Content -Path "C:\Windows\System32\drivers\etc\hosts" -Value "`n127.0.0.1 node-app-dev.local`n127.0.0.1 node-app-staging.local`n127.0.0.1 node-app-prod.local"
    ipconfig /flushdns
    ```
 
 ---
 
 ### 3. Automated Vault Re-initialization & Unseal
+
 If Vault pods restart, `install.ps1` automatically reads `vault-keys.json` (or the backup JSON configured in `.env`) to unseal the vault.
 
 * **Force Reset Vault:** Run the following command to cleanly wipe and re-initialize Vault without manual namespace patching:
@@ -340,6 +343,7 @@ If Vault pods restart, `install.ps1` automatically reads `vault-keys.json` (or t
 ---
 
 ### 4. Registering & Troubleshooting Argo CD Applications (`k8s/argocd/application.yaml`)
+
 Do **not** apply Helm values files directly via `kubectl apply -f k8s/helm-chart/values-dev.yaml` (which fails because values files are not Kubernetes manifests) or deploy manually via `helm upgrade --install` if you want Argo CD to manage and track the workload.
 
 * **Register All Environments (`dev`, `staging`, `prod`):**
@@ -358,12 +362,32 @@ Do **not** apply Helm values files directly via `kubectl apply -f k8s/helm-chart
 
 ---
 
-### 5. Resolving Argo CD Sync & Namespace Errors (CLI)
-* **`spec.selector: field is immutable`:** Pass `--replace` or `--sync-option Replace=true` during Argo CD CLI sync:
+### 5. Resolving Argo CD Sync, Branch, & Ingress Routing Errors
+
+* **`ComparisonError: unable to resolve 'staging' / 'main' to a commit SHA: revision not found` (`Sync Status: Unknown`):**
+  Argo CD requires the target Git branches defined in `k8s/argocd/application.yaml` (`dev`, `staging`, `main`) to exist on the remote repository. Create and push missing branches from `dev`:
+  ```cmd
+  git checkout dev && git pull origin dev
+  git checkout -B staging && git push -u origin staging
+  git checkout -B main && git push -u origin main
+  git checkout dev
+  ```
+* **Ingress Returns `404 Not Found` (`nginx`) or `Ingress` Resource Is Missing:**
+  Ensure `ingress.enabled: true`, `service.type: ClusterIP`, and valid YAML list indentation (`- host:` and `- path:`) are committed and pushed in both `k8s/helm-chart/values-*.yaml` and `k8s/helm-chart/templates/ingress.yaml`. Verify with:
+  ```cmd
+  kubectl get ingress,svc -n dev-apps
+  ```
+* **Force Immediate Argo CD Refresh (Bypass 3-Minute Polling):**
+  ```cmd
+  kubectl patch application node-app-dev -n argocd --type merge -p "{\"metadata\":{\"annotations\":{\"argocd.argoproj.io/refresh\":\"hard\"}}}"
+  kubectl patch application node-app-staging -n argocd --type merge -p "{\"metadata\":{\"annotations\":{\"argocd.argoproj.io/refresh\":\"hard\"}}}"
+  kubectl patch application node-app-prod -n argocd --type merge -p "{\"metadata\":{\"annotations\":{\"argocd.argoproj.io/refresh\":\"hard\"}}}"
+  ```
+* **`spec.selector: field is immutable` (CLI):** Pass `--replace` or `--sync-option Replace=true` during Argo CD CLI sync:
   ```bash
   argocd app sync node-app-dev --replace
   ```
-* **`namespaces "dev-apps" not found`:** Enforce automated namespace creation during Argo CD app registration:
+* **`namespaces "dev-apps" not found` (CLI):** Enforce automated namespace creation during Argo CD app registration:
   ```bash
   argocd app create node-app-dev --sync-option CreateNamespace=true --upsert
   ```
@@ -371,19 +395,22 @@ Do **not** apply Helm values files directly via `kubectl apply -f k8s/helm-chart
 ---
 
 ### 6. Offline Mitigation & Local Artifactory (Nexus)
+
 To prevent network timeouts during Jenkins image builds, `install.ps1` uses the Nexus REST API to provision the `raw-binaries` repository and automatically uploads cached Linux binaries from `bin/` (`kubectl`, `docker-24.0.9.tgz`, `buildx`, `argocd`, `sonar-scanner-cli`, `terraform`).
 
 ---
 
 ### 7. CI/CD Strategy: Image Promotion & Multi-Environment
+
 To maintain production stability, the Jenkins pipeline follows the **Build Once, Deploy Anywhere** pattern:
 
-* **Dev Environment (`dev` — `node-app-dev.local` / fallback `nodePort: 30001`):** Checks out source code, runs unit tests, executes SonarQube SAST scan, builds the Docker image (e.g., `01-dev`), pushes to Docker Hub, and updates `values-dev.yaml`.
-* **Staging & Production (`staging` — `node-app-staging.local` / `prod` — `node-app-prod.local`):** **No rebuilds allowed.** Accepts `IMAGE_TAG_TO_PROMOTE` (e.g., `01-dev`), re-tags the verified image (`01-staging` / `01-prod`), and updates the respective Helm values file, gated by a manual **Approval Gate** for Production.
+* **Dev Environment (`dev` — `node-app-dev.local` / fallback `nodePort: 30001`):** Checks out source code, runs unit tests, executes SonarQube SAST scan, builds the Docker image (e.g., `64-dev`), pushes to Docker Hub, and updates `values-dev.yaml`.
+* **Staging & Production (`staging` — `node-app-staging.local` / `prod` — `node-app-prod.local`):** **No rebuilds allowed.** Accepts `IMAGE_TAG_TO_PROMOTE` (e.g., `64-dev`), re-tags the verified image (`64-staging` / `64-prod`), and updates the respective Helm values file, gated by a manual **Approval Gate** for Production.
 
 ---
 
 ### 8. Resetting Jenkins Build Counter
+
 To clear build history and reset build numbering back to `#1` (`01-dev`), open **Jenkins -> Manage Jenkins -> Script Console** and run:
 
 ```groovy
@@ -397,6 +424,7 @@ println "Build history cleared. Next build will start at #1"
 ---
 
 ### 9. Docker & WSL2 System Maintenance
+
 ```powershell
 # Reset WSL2 networking if Docker Desktop encounters SSL/API timeouts
 wsl --shutdown
@@ -404,6 +432,8 @@ wsl --shutdown
 # Clean unused dangling images/containers (omit --volumes to keep persistent data)
 docker system prune -a
 ```
+
+---
 
 ## 🛠️ Git Version Control Guide
 
