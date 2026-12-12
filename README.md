@@ -301,7 +301,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ## 🔧 Troubleshooting & Operations Guide
 
 ### 1. Optimizing VmmemWSL Memory & Disk Usage
-Running JVM workloads (Jenkins, SonarQube, Nexus) alongside Kubernetes, Prometheus, and Thanos locally can cause WSL2 memory pressure, disk thrashing (99%), or Kubernetes API (`127.0.0.1:6443`) TLS handshake timeouts. Create or edit `C:\Users\<USER>\.wslconfig` to cap resource consumption:
+Running JVM workloads (Jenkins, SonarQube, Nexus) alongside Kubernetes, Prometheus, and Thanos locally can cause WSL2 memory pressure, high disk utilization, or Kubernetes API (`127.0.0.1:6443`) TLS handshake timeouts. Create or update `C:\Users\<USER>\.wslconfig` to cap resource consumption:
 
 ```toml
 [wsl2]
@@ -312,19 +312,39 @@ pageReporting=true
 autoMemoryReclaim=gradual
 ```
 
-### 2. Automated Vault Re-initialization & Unseal
-If Vault pods restart, `install.ps1` automatically reads `vault-keys.json` (or the backup JSON in `.env`) to execute the unseal operation.
-- **Force Reset Vault:** Run `.\scripts\powershell\install.ps1 -CleanVault` to cleanly wipe and re-initialize Vault without manual namespace patching.
+*(Apply changes by running `wsl --shutdown` in PowerShell and restarting Docker Desktop.)*
 
-### 3. Offline Mitigation & Local Artifactory (Nexus)
+---
+
+### 2. Local DNS Resolution & Windows `hosts` Configuration
+If local `.local` domains (e.g., `node-app-dev.local`, `argocd.local`, `grafana.local`) fail to resolve or `ipconfig /flushdns` returns `The requested operation requires elevation`, update the Windows `hosts` file using an elevated shell:
+
+1. **Open PowerShell as Administrator:**
+   * Press **`Win + X`** and select **Terminal (Admin)** or **Windows PowerShell (Admin)**, then approve the UAC prompt.
+2. **Append the local domain entry and flush the DNS cache:**
+   ```powershell
+   Add-Content -Path "C:\Windows\System32\drivers\etc\hosts" -Value "`n127.0.0.1 node-app-dev.local"
+   ipconfig /flushdns
+   ```
+
+---
+
+### 3. Automated Vault Re-initialization & Unseal
+If Vault pods restart, `install.ps1` automatically reads `vault-keys.json` (or the backup JSON configured in `.env`) to unseal the vault.
+* **Force Reset Vault:** Run the following command to cleanly wipe and re-initialize Vault without manual namespace patching:
+  ```powershell
+  .\scripts\powershell\install.ps1 -CleanVault
+  ```
+
+### 4. Offline Mitigation & Local Artifactory (Nexus)
 To prevent network timeouts during Jenkins image builds, `install.ps1` uses the Nexus REST API to provision the `raw-binaries` repository and automatically uploads cached Linux binaries from `bin/` (`kubectl`, `docker-24.0.9.tgz`, `buildx`, `argocd`, `sonar-scanner-cli`, `terraform`).
 
-### 4. CI/CD Strategy: Image Promotion & Multi-Environment
+### 5. CI/CD Strategy: Image Promotion & Multi-Environment
 To maintain production stability, the Jenkins pipeline follows the **Build Once, Deploy Anywhere** pattern:
 - **Dev Environment (`dev` — `nodePort: 30001`):** Checks out source code, runs unit tests, executes SonarQube SAST scan, builds the Docker image (e.g., `01-dev`), pushes to Docker Hub, and updates `values-dev.yaml`.
 - **Staging & Production (`staging` — `nodePort: 30002` / `prod` — `nodePort: 30000`):** **No rebuilds allowed.** Accepts `IMAGE_TAG_TO_PROMOTE` (e.g., `01-dev`), re-tags the verified image (`01-staging` / `01-prod`), and updates the respective Helm values file, gated by a manual **Approval Gate** for Production.
 
-### 5. Resolving ArgoCD Sync & Namespace Errors
+### 6. Resolving ArgoCD Sync & Namespace Errors
 - **`spec.selector: field is immutable`:** Pass `--replace` or `--sync-option Replace=true` during ArgoCD CLI sync:
   ```bash
   argocd app sync node-app-dev --replace
@@ -334,7 +354,7 @@ To maintain production stability, the Jenkins pipeline follows the **Build Once,
   argocd app create node-app-dev --sync-option CreateNamespace=true --upsert
   ```
 
-### 6. Resetting Jenkins Build Counter
+### 7. Resetting Jenkins Build Counter
 To clear build history and reset build numbering back to `#1` (`01-dev`), open **Jenkins -> Manage Jenkins -> Script Console** and run:
 ```groovy
 def job = Jenkins.instance.getItem("npm-cicd")
@@ -344,7 +364,7 @@ job.saveNextBuildNumber()
 println "Build history cleared. Next build will start at #1"
 ```
 
-### 7. Docker & WSL2 System Maintenance
+### 8. Docker & WSL2 System Maintenance
 ```powershell
 # Reset WSL2 networking if Docker Desktop encounters SSL/API timeouts
 wsl --shutdown
