@@ -331,31 +331,61 @@ If local `.local` domains (e.g., `node-app-dev.local`, `argocd.local`, `grafana.
 
 ### 3. Automated Vault Re-initialization & Unseal
 If Vault pods restart, `install.ps1` automatically reads `vault-keys.json` (or the backup JSON configured in `.env`) to unseal the vault.
+
 * **Force Reset Vault:** Run the following command to cleanly wipe and re-initialize Vault without manual namespace patching:
   ```powershell
   .\scripts\powershell\install.ps1 -CleanVault
   ```
 
-### 4. Offline Mitigation & Local Artifactory (Nexus)
-To prevent network timeouts during Jenkins image builds, `install.ps1` uses the Nexus REST API to provision the `raw-binaries` repository and automatically uploads cached Linux binaries from `bin/` (`kubectl`, `docker-24.0.9.tgz`, `buildx`, `argocd`, `sonar-scanner-cli`, `terraform`).
+---
 
-### 5. CI/CD Strategy: Image Promotion & Multi-Environment
-To maintain production stability, the Jenkins pipeline follows the **Build Once, Deploy Anywhere** pattern:
-- **Dev Environment (`dev` — `nodePort: 30001`):** Checks out source code, runs unit tests, executes SonarQube SAST scan, builds the Docker image (e.g., `01-dev`), pushes to Docker Hub, and updates `values-dev.yaml`.
-- **Staging & Production (`staging` — `nodePort: 30002` / `prod` — `nodePort: 30000`):** **No rebuilds allowed.** Accepts `IMAGE_TAG_TO_PROMOTE` (e.g., `01-dev`), re-tags the verified image (`01-staging` / `01-prod`), and updates the respective Helm values file, gated by a manual **Approval Gate** for Production.
+### 4. Registering & Troubleshooting Argo CD Applications (`k8s/argocd/application.yaml`)
+Do **not** apply Helm values files directly via `kubectl apply -f k8s/helm-chart/values-dev.yaml` (which fails because values files are not Kubernetes manifests) or deploy manually via `helm upgrade --install` if you want Argo CD to manage and track the workload.
 
-### 6. Resolving ArgoCD Sync & Namespace Errors
-- **`spec.selector: field is immutable`:** Pass `--replace` or `--sync-option Replace=true` during ArgoCD CLI sync:
+* **Register All Environments (`dev`, `staging`, `prod`):**
+  ```powershell
+  kubectl apply -f k8s/argocd/application.yaml
+  ```
+* **Verify Application Sync Status:**
+  ```powershell
+  kubectl get applications -n argocd
+  ```
+* **Note on Finalizer Warning:** The warning `metadata.finalizers: "resources-finalizer.argocd.argoproj.io"` is benign and expected—it ensures Argo CD cascades resource deletion cleanly when an `Application` object is removed.
+* **Clean Up Manual Helm Releases Before Syncing:** If an environment was previously deployed manually using `helm install`, uninstall it first so Argo CD can take ownership cleanly:
+  ```powershell
+  helm uninstall node-app-dev -n dev-apps
+  ```
+
+---
+
+### 5. Resolving Argo CD Sync & Namespace Errors (CLI)
+* **`spec.selector: field is immutable`:** Pass `--replace` or `--sync-option Replace=true` during Argo CD CLI sync:
   ```bash
   argocd app sync node-app-dev --replace
   ```
-- **`namespaces "dev-apps" not found`:** Enforce automated namespace creation during ArgoCD app registration:
+* **`namespaces "dev-apps" not found`:** Enforce automated namespace creation during Argo CD app registration:
   ```bash
   argocd app create node-app-dev --sync-option CreateNamespace=true --upsert
   ```
 
-### 7. Resetting Jenkins Build Counter
+---
+
+### 6. Offline Mitigation & Local Artifactory (Nexus)
+To prevent network timeouts during Jenkins image builds, `install.ps1` uses the Nexus REST API to provision the `raw-binaries` repository and automatically uploads cached Linux binaries from `bin/` (`kubectl`, `docker-24.0.9.tgz`, `buildx`, `argocd`, `sonar-scanner-cli`, `terraform`).
+
+---
+
+### 7. CI/CD Strategy: Image Promotion & Multi-Environment
+To maintain production stability, the Jenkins pipeline follows the **Build Once, Deploy Anywhere** pattern:
+
+* **Dev Environment (`dev` — `node-app-dev.local` / fallback `nodePort: 30001`):** Checks out source code, runs unit tests, executes SonarQube SAST scan, builds the Docker image (e.g., `01-dev`), pushes to Docker Hub, and updates `values-dev.yaml`.
+* **Staging & Production (`staging` — `node-app-staging.local` / `prod` — `node-app-prod.local`):** **No rebuilds allowed.** Accepts `IMAGE_TAG_TO_PROMOTE` (e.g., `01-dev`), re-tags the verified image (`01-staging` / `01-prod`), and updates the respective Helm values file, gated by a manual **Approval Gate** for Production.
+
+---
+
+### 8. Resetting Jenkins Build Counter
 To clear build history and reset build numbering back to `#1` (`01-dev`), open **Jenkins -> Manage Jenkins -> Script Console** and run:
+
 ```groovy
 def job = Jenkins.instance.getItem("npm-cicd")
 job.builds.each { it.delete() }
@@ -364,7 +394,9 @@ job.saveNextBuildNumber()
 println "Build history cleared. Next build will start at #1"
 ```
 
-### 8. Docker & WSL2 System Maintenance
+---
+
+### 9. Docker & WSL2 System Maintenance
 ```powershell
 # Reset WSL2 networking if Docker Desktop encounters SSL/API timeouts
 wsl --shutdown
@@ -372,8 +404,6 @@ wsl --shutdown
 # Clean unused dangling images/containers (omit --volumes to keep persistent data)
 docker system prune -a
 ```
-
----
 
 ## 🛠️ Git Version Control Guide
 

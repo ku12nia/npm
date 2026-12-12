@@ -18,16 +18,15 @@ image:
 # 3. Networking: Service (Internal Access)
 # ==========================================
 service:
-  type: NodePort
+  type: ClusterIP
   port: 80
   targetPort: 3000
-  nodePort: 30001
 
 # ==========================================
 # 4. Networking: Ingress (External Access)
 # ==========================================
 ingress:
-  enabled: false  # Change to true if you are already using a domain or reverse proxy.
+  enabled: true
   className: "nginx"
   annotations: {}
     # kubernetes.io/ingress.class: nginx
