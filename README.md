@@ -225,18 +225,21 @@ sed -i -e 's/\r$//' install.sh
 
 ## 🌐 Accessing Services & Auto-Seeded Credentials
 
-| Service             | Ingress URL               | Fallback Direct URL     | Configured Credentials (.env)
-| ------------------- | ------------------------- | ----------------------- | :----------------------------------------
-| **Jenkins**         | `http://jenkins.local`    | `http://localhost:8080` | User: `JENKINS_USER` / Pass: `JENKINS_PASSWORD`
-| **Nexus 3**         | `http://nexus.local`      | `http://localhost:8082` | User: `admin` / Pass: `NEXUS_PASSWORD`
-| **SonarQube**       | `http://sonarqube.local`  | `http://localhost:9002` | User: `admin` / Pass: `SONAR_PASSWORD`
-| **ArgoCD UI**       | `http://argocd.local`     | —                       | User: `admin` / Pass: `ARGOCD_PASSWORD`
-| **pgAdmin 4**       | `http://pgadmin.local`    | `http://localhost:8081` | User: `PGADMIN_EMAIL` / Pass: `PGADMIN_PASSWORD`
-| **HashiCorp Vault** | `http://vault.local`      | `http://localhost:8200` | Root Token in `vault-keys.json` & terminal
-| **Grafana UI**      | `http://grafana.local`    | —                       | User: `admin` / Pass: `GRAFANA_PASSWORD`
-| **Thanos Query UI** | `http://thanos.local`     | —                       | DS: `http://thanos-query.monitoring.svc.cluster.local:9090`
-| **MinIO Console**   | `http://minio.local`      | —                       | User: `MINIO_ROOT_USER` / Pass: `MINIO_ROOT_PASSWORD`
-| **PostgreSQL**      | —                         | `localhost:5432`        | User: `postgres` / Pass: `POSTGRES_PASSWORD`
+| Service                | Ingress URL                     | Fallback Direct URL     | Configured Credentials (.env)
+| ---------------------- | ------------------------------- | ----------------------- | :----------------------------------------
+| **Jenkins**            | `http://jenkins.local`          | `http://localhost:8080` | User: `JENKINS_USER` / Pass: `JENKINS_PASSWORD`
+| **Nexus 3**            | `http://nexus.local`            | `http://localhost:8082` | User: `admin` / Pass: `NEXUS_PASSWORD`
+| **SonarQube**          | `http://sonarqube.local`        | `http://localhost:9002` | User: `admin` / Pass: `SONAR_PASSWORD`
+| **ArgoCD UI**          | `http://argocd.local`           | —                       | User: `admin` / Pass: `ARGOCD_PASSWORD`
+| **pgAdmin 4**          | `http://pgadmin.local`          | `http://localhost:8081` | User: `PGADMIN_EMAIL` / Pass: `PGADMIN_PASSWORD`
+| **HashiCorp Vault**    | `http://vault.local`            | `http://localhost:8200` | Root Token in `vault-keys.json` & terminal
+| **Grafana UI**         | `http://grafana.local`          | —                       | User: `admin` / Pass: `GRAFANA_PASSWORD`
+| **Thanos Query UI**    | `http://thanos.local`           | —                       | DS: `http://thanos-query.monitoring.svc.cluster.local:9090`
+| **MinIO Console**      | `http://minio.local`            | —                       | User: `MINIO_ROOT_USER` / Pass: `MINIO_ROOT_PASSWORD`
+| **PostgreSQL**         | —                               | `localhost:5432`        | User: `postgres` / Pass: `POSTGRES_PASSWORD`
+| **Node.js App (Dev)**  | `http://node-app-dev.local`     | —                       | Public endpoint (Namespace: `dev-apps`)
+| **Node.js App (Stg)**  | `http://node-app-staging.local` | —                       | Public endpoint (Namespace: `staging-apps`)
+| **Node.js App (Prod)** | `http://node-app-prod.local`    | —                       | Public endpoint (Namespace: `prod-apps`)
 
 > **💡 Tip (Connecting Kubernetes pgAdmin to Docker PostgreSQL):** Because pgAdmin runs inside **Kubernetes** while PostgreSQL runs on **Docker Desktop**, standard `localhost` or `127.0.0.1` inside pgAdmin will result in a `Connection Refused` error. Use `host.docker.internal` (or your host machine's local IPv4 address from `ipconfig`) as the Host name/address when adding the server in pgAdmin.
 
